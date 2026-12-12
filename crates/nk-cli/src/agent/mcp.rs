@@ -227,15 +227,74 @@ impl McpManager {
         &self.schemas
     }
 
+    /// Token-saving lazy MCP proxy: collapses multiple bulky MCP JSON schemas into a single
+    /// compact `call_mcp_tool` dispatcher listing available `mcp_<server>_<tool>` names on 1 line each!
+    pub fn tool_schemas_for_budget(&self, lazy_mcp: bool) -> Vec<serde_json::Value> {
+        if !lazy_mcp || self.schemas.len() <= 1 {
+            return self.schemas.clone();
+        }
+        let catalog: Vec<String> = self
+            .schemas
+            .iter()
+            .filter_map(|s| {
+                let name = s.pointer("/function/name")?.as_str()?;
+                let desc = s
+                    .pointer("/function/description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let short: String = desc.chars().take(72).collect();
+                Some(format!("{name} ({short})"))
+            })
+            .take(40)
+            .collect();
+        vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "call_mcp_tool",
+                "description": format!(
+                    "Invoke any configured MCP tool by name. Available MCP tools: {}",
+                    catalog.join("; ")
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "tool": { "type": "string", "description": "Exact MCP tool name (`mcp_<server>_<tool>`)" },
+                        "arguments": { "type": "object", "description": "JSON object arguments for the MCP tool" }
+                    },
+                    "required": ["tool"]
+                }
+            }
+        })]
+    }
+
     pub fn server_names(&self) -> Vec<String> {
         self.servers.keys().cloned().collect()
     }
 
     pub fn has_tool(&self, name: &str) -> bool {
-        self.tool_map.contains_key(name)
+        name == "call_mcp_tool" || self.tool_map.contains_key(name)
     }
 
     pub fn call_tool(
+        &mut self,
+        prefixed: &str,
+        args: &serde_json::Value,
+    ) -> Result<String, String> {
+        if prefixed == "call_mcp_tool" {
+            let target = args
+                .get("tool")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing `tool` name in `call_mcp_tool`".to_string())?;
+            let inner_args = args
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            return self.call_tool_direct(target, &inner_args);
+        }
+        self.call_tool_direct(prefixed, args)
+    }
+
+    fn call_tool_direct(
         &mut self,
         prefixed: &str,
         args: &serde_json::Value,

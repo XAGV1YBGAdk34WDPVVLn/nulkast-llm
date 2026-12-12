@@ -6,7 +6,122 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+static SAVED_FILTER_CHARS: AtomicUsize = AtomicUsize::new(0);
+
+/// Approximate cumulative LLM prompt tokens saved in this process by `smart_tool_filter`.
+pub fn tokens_saved_by_filter() -> usize {
+    SAVED_FILTER_CHARS.load(Ordering::Relaxed) / 3
+}
+
+/// Strip ANSI CSI/OSC escape sequences and compress repetitive build/test progress boilerplate
+/// (`Compiling ...`, `Downloading ...`, carriage-return spinners, passing `test ... ok` floods when a failure exists).
+/// Preserves 100% of errors, warnings, failed test traces, and summary lines!
+pub fn compress_command_output(raw: &str) -> String {
+    // 1. Strip ANSI escape codes & resolve `\r` carriage-return overwrites per line
+    let mut ansi_clean = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\x1b' {
+            if i + 1 < chars.len() && chars[i + 1] == '[' {
+                i += 2;
+                while i < chars.len() && !('@'..='~').contains(&chars[i]) {
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+            if i + 1 < chars.len() && chars[i + 1] == ']' {
+                i += 2;
+                while i < chars.len() && chars[i] != '\x07' {
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        ansi_clean.push(ch);
+        i += 1;
+    }
+
+    let has_test_failure = ansi_clean.contains("FAILED")
+        || ansi_clean.contains("failures:")
+        || ansi_clean.contains("panicked at");
+
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut omitted_progress = 0usize;
+    let mut omitted_ok_tests = 0usize;
+    let mut prev_blank = false;
+
+    for raw_ln in ansi_clean.split('\n') {
+        // Handle `\r` progress-bar overwrites (keep final segment after last non-trailing `\r`)
+        let ln = raw_ln
+            .trim_end_matches('\r')
+            .rsplit('\r')
+            .next()
+            .unwrap_or(raw_ln);
+        let trimmed = ln.trim();
+        if trimmed.is_empty() {
+            if !prev_blank {
+                out_lines.push(String::new());
+                prev_blank = true;
+            }
+            continue;
+        }
+        prev_blank = false;
+
+        let is_build_progress = trimmed.starts_with("Compiling ")
+            || trimmed.starts_with("Checking ")
+            || trimmed.starts_with("Downloading ")
+            || trimmed.starts_with("Downloaded ")
+            || trimmed.starts_with("Building [")
+            || trimmed.starts_with("Fetch [")
+            || trimmed.starts_with("Updating crates.io");
+        if is_build_progress {
+            omitted_progress += 1;
+            continue;
+        }
+        if omitted_progress > 0 {
+            out_lines.push(format!(
+                "[... {omitted_progress} build/download progress line(s) omitted ...]"
+            ));
+            omitted_progress = 0;
+        }
+
+        if has_test_failure && trimmed.starts_with("test ") && trimmed.ends_with(" ... ok") {
+            omitted_ok_tests += 1;
+            continue;
+        }
+        if omitted_ok_tests > 0 {
+            out_lines.push(format!(
+                "[... {omitted_ok_tests} passing test line(s) omitted ...]"
+            ));
+            omitted_ok_tests = 0;
+        }
+        out_lines.push(ln.to_string());
+    }
+    if omitted_progress > 0 {
+        out_lines.push(format!(
+            "[... {omitted_progress} build/download progress line(s) omitted ...]"
+        ));
+    }
+    if omitted_ok_tests > 0 {
+        out_lines.push(format!(
+            "[... {omitted_ok_tests} passing test line(s) omitted ...]"
+        ));
+    }
+
+    let compressed = out_lines.join("\n");
+    if raw.len() > compressed.len() {
+        SAVED_FILTER_CHARS.fetch_add(raw.len() - compressed.len(), Ordering::Relaxed);
+    }
+    compressed
+}
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
@@ -30,6 +145,10 @@ impl ActiveCommandHandle {
 
     pub fn set(&self, pid: u32) {
         self.pid.store(pid, Ordering::SeqCst);
+    }
+
+    pub fn get(&self) -> u32 {
+        self.pid.load(Ordering::Relaxed)
     }
 
     pub fn clear(&self) {
@@ -298,13 +417,27 @@ pub fn preview_tool_diff(root: &Path, name: &str, args: &serde_json::Value) -> O
     }
 }
 
-/// Execute a built-in workspace tool and return `(compact_summary, full_output)`.
+/// Execute a built-in workspace tool with default caps (`max_chars=6000`, `smart_filter=false`).
+#[cfg(test)]
 pub fn execute_tool(
     root: &Path,
     name: &str,
     args: &serde_json::Value,
     active_cmd: Option<&ActiveCommandHandle>,
 ) -> Result<(String, String), String> {
+    execute_tool_with_opts(root, name, args, active_cmd, 6000, false)
+}
+
+/// Execute a built-in workspace tool with configurable output budget & smart command boilerplate filtering.
+pub fn execute_tool_with_opts(
+    root: &Path,
+    name: &str,
+    args: &serde_json::Value,
+    active_cmd: Option<&ActiveCommandHandle>,
+    tool_max_chars: usize,
+    smart_filter: bool,
+) -> Result<(String, String), String> {
+    let cap_chars = tool_max_chars.clamp(800, 32_000);
     match name {
         "list_dir" => {
             let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
@@ -323,7 +456,6 @@ pub fn execute_tool(
             Ok((format!("{rel} ({count} entries)"), entries.join("\n")))
         }
         "read_file" => {
-            const MAX_READ_CHARS: usize = 6000;
             const MAX_LINE_CHARS: usize = 400;
             let rel = args
                 .get("path")
@@ -355,7 +487,7 @@ pub fn execute_tool(
                     (*line).to_string()
                 };
                 let entry = format!("{:>4}: {clipped}\n", start + i + 1);
-                if out.len() + entry.len() > MAX_READ_CHARS && i > 0 {
+                if out.len() + entry.len() > cap_chars && i > 0 {
                     truncated = true;
                     break;
                 }
@@ -364,14 +496,13 @@ pub fn execute_tool(
             }
             if truncated && actual_end < total {
                 out.push_str(&format!(
-                    "...[output capped at {MAX_READ_CHARS} chars; call read_file(path=\"{rel}\", start_line={}) for more]\n",
+                    "...[output capped at {cap_chars} chars; call read_file(path=\"{rel}\", start_line={}) for more]\n",
                     actual_end + 1
                 ));
             }
             Ok((format!("{rel} (L{}-L{actual_end}/{total})", start + 1), out))
         }
         "grep_search" => {
-            const MAX_GREP_CHARS: usize = 6000;
             let query = args
                 .get("query")
                 .and_then(|v| v.as_str())
@@ -407,15 +538,15 @@ pub fn execute_tool(
             );
             let summary = format!("'{query}' ({} match(es))", hits.len());
             let mut joined = hits.join("\n");
-            if joined.chars().count() > MAX_GREP_CHARS {
-                joined = joined.chars().take(MAX_GREP_CHARS).collect();
-                joined.push_str("\n...[grep output capped at 6000 chars]");
+            if joined.chars().count() > cap_chars {
+                joined = joined.chars().take(cap_chars).collect();
+                joined.push_str(&format!("\n...[grep output capped at {cap_chars} chars]"));
             }
             Ok((summary, joined))
         }
         "repo_map" => {
             let rel = args.get("path").and_then(|v| v.as_str());
-            let map = super::workspace::build_repo_map(root, rel, 6000)?;
+            let map = super::workspace::build_repo_map(root, rel, cap_chars)?;
             let line_cnt = map.lines().count();
             let label = rel.unwrap_or(".");
             Ok((format!("{label} ({line_cnt} lines)"), map))
@@ -597,8 +728,12 @@ pub fn execute_tool(
                 }
                 combined.push_str(&stderr);
             }
-            if combined.chars().count() > 8000 {
-                combined = combined.chars().take(8000).collect();
+            if smart_filter {
+                combined = compress_command_output(&combined);
+            }
+            let cmd_cap = cap_chars.max(1200);
+            if combined.chars().count() > cmd_cap {
+                combined = combined.chars().take(cmd_cap).collect();
                 combined.push_str("\n...[truncated]");
             }
             Ok((
@@ -865,5 +1000,36 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn smart_command_filter_strips_ansi_and_progress_floods() {
+        let before = tokens_saved_by_filter();
+        let noisy = "\x1b[1;32m   Compiling\x1b[0m foo v0.1.0\n\
+                     \x1b[1;32m   Compiling\x1b[0m bar v0.2.0\n\
+                     Downloading [=>   ] 10%\rDownloading [====>] 100%\n\
+                     running 3 tests\n\
+                     test alpha ... ok\n\
+                     test beta ... ok\n\
+                     test gamma ... FAILED\n\
+                     failures:\n\
+                     thread 'gamma' panicked at src/lib.rs:42: assertion failed\n\
+                     test result: FAILED. 2 passed; 1 failed\n";
+        let clean = compress_command_output(noisy);
+        assert!(
+            !clean.contains("\x1b["),
+            "ANSI escape sequences must be stripped"
+        );
+        assert!(
+            clean.contains("build/download progress line(s) omitted"),
+            "progress lines should collapse: {clean}"
+        );
+        assert!(
+            clean.contains("2 passing test line(s) omitted"),
+            "passing tests should collapse when a test failed: {clean}"
+        );
+        assert!(clean.contains("test gamma ... FAILED"));
+        assert!(clean.contains("panicked at src/lib.rs:42"));
+        assert!(tokens_saved_by_filter() >= before);
     }
 }

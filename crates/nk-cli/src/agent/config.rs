@@ -343,6 +343,27 @@ pub struct AgentConfig {
     pub request_timeout_secs: Option<u64>,
     #[serde(default)]
     pub max_steps: Option<usize>,
+    /// Optional default `provider/model` (or `model`) for subagents (e.g. `"local/qwen3.5-9b"` or `"gemini/gemini-2.5-flash"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_model: Option<String>,
+    /// Token-saving profile: `"off"` (default), `"balanced"`, or `"aggressive"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub economy_mode: Option<String>,
+    /// Strip ANSI codes, repetitive build progress bars, and passing-test floods from `run_command` output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smart_tool_filter: Option<bool>,
+    /// Per-tool output character cap (`800..=32000`; overrides `6000` default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_max_chars: Option<usize>,
+    /// Collapse multiple MCP server tool schemas into a 1-tool `call_mcp_tool` lazy proxy to save schema tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lazy_mcp: Option<bool>,
+    /// Enable progressive-disclosure `SKILL.md` index injection (default: `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills_enabled: Option<bool>,
+    /// Optional extra directories searched for `<dir>/<skill>/SKILL.md`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_skill_dirs: Vec<String>,
 }
 
 impl AgentConfig {
@@ -408,6 +429,86 @@ impl AgentConfig {
         if ovr.max_steps.is_some() {
             self.max_steps = ovr.max_steps;
         }
+        if ovr.subagent_model.is_some() {
+            self.subagent_model = ovr.subagent_model;
+        }
+        if ovr.economy_mode.is_some() {
+            self.economy_mode = ovr.economy_mode;
+        }
+        if ovr.smart_tool_filter.is_some() {
+            self.smart_tool_filter = ovr.smart_tool_filter;
+        }
+        if ovr.tool_max_chars.is_some() {
+            self.tool_max_chars = ovr.tool_max_chars;
+        }
+        if ovr.lazy_mcp.is_some() {
+            self.lazy_mcp = ovr.lazy_mcp;
+        }
+        if ovr.skills_enabled.is_some() {
+            self.skills_enabled = ovr.skills_enabled;
+        }
+        if !ovr.extra_skill_dirs.is_empty() {
+            self.extra_skill_dirs = ovr.extra_skill_dirs;
+        }
+    }
+
+    pub fn effective_economy_mode(&self) -> &'static str {
+        match self
+            .economy_mode
+            .as_deref()
+            .unwrap_or("off")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "aggressive" | "max" | "high" => "aggressive",
+            "balanced" | "on" | "true" | "1" | "auto" => "balanced",
+            _ => "off",
+        }
+    }
+
+    pub fn effective_smart_tool_filter(&self) -> bool {
+        self.smart_tool_filter
+            .unwrap_or_else(|| self.effective_economy_mode() != "off")
+    }
+
+    pub fn effective_lazy_mcp(&self) -> bool {
+        self.lazy_mcp
+            .unwrap_or_else(|| self.effective_economy_mode() != "off")
+    }
+
+    pub fn effective_tool_max_chars(&self) -> usize {
+        if let Some(explicit) = self.tool_max_chars {
+            return explicit.clamp(800, 32_000);
+        }
+        match self.effective_economy_mode() {
+            "aggressive" => 2500,
+            "balanced" => 4000,
+            _ => 6000,
+        }
+    }
+
+    pub fn effective_shake_keep_tail(&self) -> usize {
+        match self.effective_economy_mode() {
+            "aggressive" => 2,
+            "balanced" => 3,
+            _ => 4,
+        }
+    }
+
+    pub fn effective_auto_compact_pct(&self) -> u8 {
+        if let Some(pct) = self.auto_compact_pct {
+            return pct.clamp(50, 95);
+        }
+        match self.effective_economy_mode() {
+            "aggressive" => 65,
+            "balanced" => 75,
+            _ => DEFAULT_AUTO_COMPACT_PCT,
+        }
+    }
+
+    pub fn effective_skills_enabled(&self) -> bool {
+        self.skills_enabled.unwrap_or(true)
     }
 
     /// Resolve active `(provider_name, ProviderConfig)` honoring explicit `--provider`,
@@ -541,6 +642,17 @@ pub fn normalize_effort(raw: &str) -> Result<String, String> {
         "xhigh" | "xh" | "max" | "extra" | "default" | "auto" => Ok("xhigh".into()),
         other => Err(format!(
             "invalid effort `{other}` (use: off, low, medium, high, xhigh)"
+        )),
+    }
+}
+
+pub fn normalize_economy_mode(raw: &str) -> Result<String, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" | "0" | "false" => Ok("off".into()),
+        "balanced" | "on" | "1" | "true" | "med" | "medium" => Ok("balanced".into()),
+        "aggressive" | "max" | "high" | "strict" => Ok("aggressive".into()),
+        other => Err(format!(
+            "invalid economy mode `{other}` (use: off, balanced, aggressive)"
         )),
     }
 }

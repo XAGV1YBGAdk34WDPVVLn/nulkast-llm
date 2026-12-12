@@ -139,15 +139,18 @@ nk -y -c
 nk -v
 nk --compact
 
-# Launch REPL directly with a specific installed model, context window, temperature, or max-tokens cap
+# Launch REPL directly with a specific installed model, context window, subagent LLM, or token-economy mode
 nk -m <#|model_name>
 nk -y -m 1 --ctx 32k --temp 0.2 --max-tokens 4096
-nk -p "Summarize src/main.rs"   # Single-shot non-interactive prompt
+nk -m corp/claude-sonnet-4 --subagent-model local/qwen3.5-9b --economy balanced
+nk -p "Summarize src/main.rs"   # Single-shot non-interactive prompt (also accepts piped stdin!)
 
 # Inspect or update persistent CLI configuration (`~/.nk/config.json` + optional repo `.nk/config.json`)
 nk config                       # Show merged effective config (API keys redacted)
 nk config path                  # Print global and active workspace config paths
 nk config set temp 0.2          # Set temperature, effort, ctx, max_tokens, auto_compact_pct, default_mode, timeouts
+nk config set subagent_model local/qwen3.5-9b
+nk config set economy balanced  # Token-saving profile: off | balanced | aggressive (plus smart_tool_filter, lazy_mcp, tool_max_chars)
 
 # Direct local inference with optional lossless speculative decoding (native Rust binary)
 nk run <model> -p "Write quicksort in Rust" --draft <draft_model> --draft-tokens 4
@@ -213,7 +216,12 @@ Run `nk` in any project directory to start an interactive coding/chat session:
 | `/list`, `/pull <spec>`, `/rm <#|name>` | List categorized models across all providers, pull Ollama/HF GGUFs, or delete local models |
 | `/shake`, `/compact` | Tier-1 error-preserving observation masking (`/shake`) & Tier-2 structured handoff compaction (`/compact`) |
 | `/ctx [auto\|16k\|128k\|1M]` | Inspect or set runtime context window (`:8205` or gateway override, saved in `~/.nk/config.json`) |
-| `/parallel <t1 ; t2 ; ...>` | Run multiple isolated subagent workers in parallel and print their results |
+| `/agents [reload \| new ...]`, `/agent <role> <task>` | Multi-LLM tool-using subagents (`research`, `reviewer`, `worker` + `.nk/agents/*.md` & `.agents/agents/*.md`); live progress rows animate **underneath the input bar** |
+| `/subagent-model [prov/m \| inherit]` | Route subagents to a fast/free secondary LLM (e.g. main agent on `corp/claude-sonnet-4`, subagents on `local/qwen3.5-9b` or `gemini/gemini-2.5-flash`) while honoring repo `allowed_providers` |
+| `/skills [reload]`, `/skill <name \| new ...>` | Progressive-disclosure `SKILL.md` skills (`.nk/skills/*/SKILL.md`, `.agents/skills/*/SKILL.md`, `~/.nk/skills/*/SKILL.md`) — ~18 tok/skill indexed, full body loaded on demand via `load_skill` |
+| `/tasks` | Inspect active and recently completed shell processes (`pid:N`), tools, and subagents (duration & isolated child tokens) |
+| `/economy [off \| balanced \| aggressive]` | Configurable token-saving engine: ANSI/build-progress/passing-test command compression (`smart_tool_filter`), 1-tool `lazy_mcp` proxy, tighter `tool_max_chars`, and earlier auto-compaction |
+| `/parallel <t1 ; t2 ; ...>` | Run multiple isolated `research` subagent workers in parallel with live under-input activity rows |
 | `/mcp [reload]` | List or reload stdio JSON-RPC 2.0 MCP servers from `~/.nk/mcp.json` and workspace `.nk/mcp.json` |
 | `/image <path>` | Attach an image (`PNG`/`JPEG`/`BMP`) to your next multimodal prompt |
 | `/history <query>`, `/turn <id>` | Punctuation-safe SQLite FTS5 + substring recall over verbatim turns (also exposed to the agent as `search_history` / `read_turn`) |
@@ -233,6 +241,7 @@ Run `nk` in any project directory to start an interactive coding/chat session:
 
 ### Keyboard Controls, Autocomplete & Unix Piping
 
+- **Live Under-Input Activity Tray (`agy`-style):** Whenever shell commands, parallel file reads, or subagents run, the DECSTBM bottom dock dynamically expands underneath the input box to display live per-task spinner rows (`[cmd · pid:41823]`, `[sub:research · local/qwen3.5-9b] step 2 · grep_search(...) 1.4s`) and collapses back to 0 tray rows the instant tasks finish.
 - **`<Tab>` Contextual Autocomplete:** Press **`Tab`** after `/...` or `@...` to autocomplete slash commands and fuzzy workspace file paths (press `Tab` repeatedly to cycle matches shown on the top dock border).
 - **`Shift-Tab` Live Mode Cycle:** Press **`Shift-Tab`** right inside the prompt box (even mid-draft!) to cycle `agent` ⇄ `plan` ⇄ `ask` without losing typed text or invalidating KV prefix cache.
 - **External Editor Handoff (`Ctrl-G`):** Press **`Ctrl-G`** to edit complex multi-line prompts in `$VISUAL` / `$EDITOR` and load them back into the docked input box.
@@ -309,6 +318,10 @@ You (or an AI agent discovering your gateway) can configure `~/.nk/config.json` 
   "default_provider": "local",
   "default_mode": "agent",
   "allowed_providers": ["corp", "local"],
+  "subagent_model": "local/qwen3.5-9b",
+  "economy_mode": "balanced",
+  "smart_tool_filter": true,
+  "lazy_mcp": true,
   "max_tokens": 4096,
   "auto_compact_pct": 80,
   "connect_timeout_secs": 10,

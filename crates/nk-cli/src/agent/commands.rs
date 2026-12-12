@@ -1256,10 +1256,14 @@ pub fn print_effective_config(workspace: &std::path::Path) {
         "  MaxSteps  : {}",
         cfg.max_steps.unwrap_or(config::DEFAULT_MAX_STEPS)
     );
+    println!("  CompactAt : {}%", cfg.effective_auto_compact_pct());
     println!(
-        "  CompactAt : {}%",
-        cfg.auto_compact_pct
-            .unwrap_or(config::DEFAULT_AUTO_COMPACT_PCT)
+        "  Subagents : model={} · economy={} (smart_filter={}, lazy_mcp={}, tool_cap={} chars)",
+        cfg.subagent_model.as_deref().unwrap_or("inherit"),
+        cfg.effective_economy_mode(),
+        cfg.effective_smart_tool_filter(),
+        cfg.effective_lazy_mcp(),
+        cfg.effective_tool_max_chars(),
     );
     println!(
         "  Timeouts  : connect={}s · request={}",
@@ -1391,9 +1395,57 @@ pub fn cmd_config(action: Option<ConfigSubcommand>) -> Result<(), String> {
                         "1" | "true" | "on" | "yes"
                     ));
                 }
+                "subagent_model" | "subagent-model" => {
+                    if matches!(
+                        v.to_ascii_lowercase().as_str(),
+                        "inherit" | "default" | "reset" | "none" | "auto"
+                    ) {
+                        cfg.subagent_model = None;
+                    } else {
+                        cfg.subagent_model = Some(v.to_string());
+                    }
+                }
+                "economy" | "economy_mode" | "token_saver" => {
+                    let norm = config::normalize_economy_mode(v)?;
+                    cfg.economy_mode = if norm == "off" { None } else { Some(norm) };
+                }
+                "smart_tool_filter" | "smart-tool-filter" => {
+                    cfg.smart_tool_filter = Some(matches!(
+                        v.to_ascii_lowercase().as_str(),
+                        "1" | "true" | "on" | "yes"
+                    ));
+                }
+                "lazy_mcp" | "lazy-mcp" => {
+                    cfg.lazy_mcp = Some(matches!(
+                        v.to_ascii_lowercase().as_str(),
+                        "1" | "true" | "on" | "yes"
+                    ));
+                }
+                "skills_enabled" | "skills" => {
+                    cfg.skills_enabled = Some(matches!(
+                        v.to_ascii_lowercase().as_str(),
+                        "1" | "true" | "on" | "yes"
+                    ));
+                }
+                "tool_max_chars" | "tool-max-chars" => {
+                    if matches!(
+                        v.to_ascii_lowercase().as_str(),
+                        "auto" | "default" | "reset"
+                    ) {
+                        cfg.tool_max_chars = None;
+                    } else {
+                        let n: usize = v.parse().map_err(|_| {
+                            format!("invalid tool_max_chars `{v}` (expected 800..=32000 or `auto`)")
+                        })?;
+                        if !(800..=32_000).contains(&n) {
+                            return Err("tool_max_chars must be between 800 and 32000".into());
+                        }
+                        cfg.tool_max_chars = Some(n);
+                    }
+                }
                 other => {
                     return Err(format!(
-                        "unknown config key `{other}` (use: temp, effort, ctx, max_tokens, max_steps, auto_compact_pct, default_mode, default_provider, default_model, connect_timeout_secs, request_timeout_secs, verbose)"
+                        "unknown config key `{other}` (use: temp, effort, ctx, max_tokens, max_steps, auto_compact_pct, default_mode, default_provider, default_model, subagent_model, economy, smart_tool_filter, lazy_mcp, tool_max_chars, skills_enabled, connect_timeout_secs, request_timeout_secs, verbose)"
                     ));
                 }
             }

@@ -908,6 +908,49 @@ def test_layer6_exhaustive_cli_options_and_commands() -> str:
                 emit({"choices": [{"delta": {"content": "STDIN_PIPE_SEEN_99"}}]})
                 finish("stop")
                 return
+            if "SUB_TASK_READ_TRACKED" in last_user and last_role == "user":
+                time.sleep(0.24)
+                tcs = [{"index": 0, "id": "sub1", "type": "function", "function": {"name": "read_file", "arguments": json.dumps({"path": "tracked.txt"})}}]
+                emit({"choices": [{"delta": {"tool_calls": tcs}}]})
+                finish("tool_calls", pt=60, gt=12)
+                return
+            if "SUB_TASK_READ_TRACKED" in last_user and last_role == "tool":
+                sub_tool_txt = str(last_msg.get("content", ""))
+                ok = "initial" in sub_tool_txt
+                emit({"choices": [{"delta": {"content": "SUB_RESEARCH_FOUND_INITIAL" if ok else f"SUB_BAD:{sub_tool_txt}"}}]})
+                finish("stop", pt=90, gt=8)
+                return
+            if "SUB_TASK_AUDIT" in last_user:
+                time.sleep(0.24)
+                used_m = body.get("model", "")
+                emit({"choices": [{"delta": {"content": f"SUB_REVIEWER_MODEL:{used_m}"}}]})
+                finish("stop", pt=70, gt=8)
+                return
+            if "SKILL_AND_SUBAGENT_TURN" in last_user and last_role == "user":
+                tcs = [
+                    {"index": 0, "id": "sk1", "type": "function", "function": {"name": "load_skill", "arguments": json.dumps({"name": "demo-skill"})}},
+                    {"index": 1, "id": "sa1", "type": "function", "function": {
+                        "name": "invoke_subagent",
+                        "arguments": json.dumps({
+                            "tasks": [
+                                {"role": "research", "prompt": "SUB_TASK_READ_TRACKED"},
+                                {"role": "reviewer", "prompt": "SUB_TASK_AUDIT", "model": "mock:beta-35b"},
+                            ]
+                        }),
+                    }},
+                ]
+                emit({"choices": [{"delta": {"tool_calls": tcs}}]})
+                finish("tool_calls", pt=180, gt=24)
+                return
+            if "SKILL_AND_SUBAGENT_TURN" in last_user and last_role == "tool":
+                tool_outs = "\n".join(str(m.get("content", "")) for m in msgs if m.get("role") == "tool")
+                ok_skill = '<skill name="demo-skill"' in tool_outs
+                ok_sub1 = "SUB_RESEARCH_FOUND_INITIAL" in tool_outs
+                ok_sub2 = "SUB_REVIEWER_MODEL:mock:beta-35b" in tool_outs
+                verdict = "SKILL_SUBAGENT_TRAY_ALL_OK" if (ok_skill and ok_sub1 and ok_sub2) else f"MISMATCH:{tool_outs[:220]}"
+                emit({"choices": [{"delta": {"content": verdict}}]})
+                finish("stop", pt=260, gt=10)
+                return
             emit({"choices": [{"delta": {"content": f"<think>hidden</think>ACK:{last_user[:40]}"}}]})
             finish("stop")
 
@@ -1033,6 +1076,11 @@ def test_layer6_exhaustive_cli_options_and_commands() -> str:
         assert "tools" not in req_last, f"--mode ask must not send tools: {req_last}"
         assert any(p.get("max_ctx") == 32768 for p in state["ctx_posts"]), f"--ctx 32k not posted: {state['ctx_posts']}"
 
+        # Verify `--economy balanced` & `--subagent-model` CLI flags inject token-economy guidance when `--system` is not overridden!
+        r_econ = run_cli(["--economy", "balanced", "--subagent-model", "mock:beta-35b", "-m", "mock:alpha-7b", "--mode", "ask", "-p", "econ ping"])
+        assert r_econ.returncode == 0, f"--economy CLI flag failed: {r_econ.stderr}"
+        assert "[TOKEN ECONOMY ACTIVE]" in state["chat_reqs"][-1]["messages"][0]["content"], "missing economy prompt block"
+
         # Verify piped `stdin` into `-p` (`git diff | nk -p "review"`)!
         r_pipe = subprocess.run(
             [nk_bin, "--url", url, "-m", "mock:alpha-7b", "--mode", "ask", "-p", "review diff"],
@@ -1096,6 +1144,22 @@ def test_layer6_exhaustive_cli_options_and_commands() -> str:
                 (b"/mcp reload\r", b"MCP servers:"),
                 (b"/btw quick tangent\r", b"ACK:quick tangent"),
                 (b"/parallel alpha_job ; beta_job\r", b"[subagent #2]"),
+                # Progressive Skills + Multi-LLM Subagents + Under-Input TaskTray + Economy Engine!
+                (b"/skills\r", b"No progressive"),
+                (b"/skill new demo-skill Fast CUDA debug guide\r", b"Created skill"),
+                (b"/skills\r", b"demo-skill"),
+                (b"/skill demo-skill\r", b"<skill name=\"demo-skill\""),
+                (b"/agents\r", b"Subagents ("),
+                (b"/agents new sql-helper mock:beta-35b\r", b"Created subagent"),
+                (b"/subagent-model mock:beta-35b\r", b"Subagent model -> mock:beta-35b"),
+                (b"/agent research SUB_TASK_AUDIT\r", b"SUB_REVIEWER_MODEL:mock:beta-35b"),
+                (b"/subagent-model inherit\r", b"Subagent model -> inherit"),
+                (b"SKILL_AND_SUBAGENT_TURN\r", b"SKILL_SUBAGENT_TRAY_ALL_OK"),
+                (b"/tasks\r", b"Recent Completed Tasks"),
+                (b"/economy\r", b"Token Economy Engine"),
+                (b"/economy balanced\r", b"Economy mode -> balanced"),
+                (b"/economy aggressive\r", b"Economy mode -> aggressive"),
+                (b"/economy off\r", b"Economy mode -> off"),
                 (f"/image {png_path}\r".encode(), b"Attached image"),
                 (b"Describe attached img\r", b"IMAGE_PAYLOAD_SEEN"),
                 # Execute all 6 tools -> check /diff & /undo & /redo!
@@ -1142,8 +1206,12 @@ def test_layer6_exhaustive_cli_options_and_commands() -> str:
             assert f.read().strip() == "initial", "/undo did not revert tracked.txt!"
         assert os.path.isfile(os.path.join(tmp_ws, "AGENTS.md")), "/init did not create AGENTS.md!"
         assert os.path.isfile(os.path.join(tmp_ws, "exported_session.html")), "/export did not create exported_session.html!"
+        assert os.path.isfile(os.path.join(tmp_ws, ".nk", "skills", "demo-skill", "SKILL.md")), "/skill new did not scaffold SKILL.md!"
+        assert os.path.isfile(os.path.join(tmp_ws, ".nk", "agents", "sql-helper.md")), "/agents new did not scaffold agent .md!"
+        assert "active tasks (" in out_s and "sub:research" in out_s, "Under-input TaskTray did not render active subagents in PTY!"
         os.remove(os.path.join(tmp_ws, "AGENTS.md"))
         os.remove(os.path.join(tmp_ws, "exported_session.html"))
+        shutil.rmtree(os.path.join(tmp_ws, ".nk"), ignore_errors=True)
         assert "<think>hidden</think>" not in out_s, "/parallel leaked raw <think> in compact mode!"
 
         # Verify `-r <nonexistent>` warns cleanly & `-r <real_id>` resumes!

@@ -80,13 +80,28 @@ pub fn load_project_rules(workspace: &Path) -> ProjectRules {
     }
 }
 
-/// Assemble the prefix-pinned `messages[0]` system prompt with workspace rules appended cleanly.
-/// Kept mode-independent so switching `agent` <-> `plan` <-> `ask` preserves 100% KV prefix cache reuse!
-pub fn compose_system_prompt(base_system: &str, rules: &ProjectRules) -> String {
+/// Assemble the prefix-pinned `messages[0]` system prompt with workspace rules, progressive skills index,
+/// and optional token-economy offloading guidance appended cleanly.
+pub fn compose_system_prompt_full(
+    base_system: &str,
+    rules: &ProjectRules,
+    skills: &[super::skills::SkillMeta],
+    economy_mode: &str,
+) -> String {
     let mut out = base_system.trim().to_string();
+    if economy_mode != "off" {
+        out.push_str(
+            "\n\n[TOKEN ECONOMY ACTIVE]: Minimize context usage: (1) prefer `repo_map` and targeted `read_file(start_line, end_line)` over reading entire large files; (2) delegate broad multi-file exploration or log triage to `invoke_subagent(role=\"research\")` so raw file reads stay out of the main context; (3) keep replies concise.",
+        );
+    }
     if !rules.combined_block.is_empty() {
         out.push_str("\n\n");
         out.push_str(&rules.combined_block);
+    }
+    let skills_idx = super::skills::format_skills_index(skills);
+    if !skills_idx.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(&skills_idx);
     }
     out
 }
@@ -437,6 +452,8 @@ fn resolve_at_token(root: &Path, token: &str) -> Option<(String, String)> {
 
 /// Built-in slash command names advertised to `<Tab>` autocomplete.
 pub const SLASH_COMMANDS: &[&str] = &[
+    "/agent",
+    "/agents",
     "/bench",
     "/btw",
     "/clear",
@@ -448,6 +465,7 @@ pub const SLASH_COMMANDS: &[&str] = &[
     "/diag",
     "/diff",
     "/doctor",
+    "/economy",
     "/effort",
     "/exit",
     "/export",
@@ -479,9 +497,13 @@ pub const SLASH_COMMANDS: &[&str] = &[
     "/settings",
     "/shake",
     "/share",
+    "/skill",
+    "/skills",
     "/steps",
+    "/subagent-model",
     "/switch",
     "/system",
+    "/tasks",
     "/temp",
     "/temperature",
     "/think",

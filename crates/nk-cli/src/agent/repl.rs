@@ -9,15 +9,25 @@ use super::AgentArgs;
 use super::checkpoints::TurnCheckpointer;
 use super::client::NkClient;
 use super::config::{self, format_ctx_short, parse_ctx_value};
-use super::dock::DockTerminal;
+use super::dock::{DockTerminal, TaskTray, TrayTaskKind};
 use super::mcp::McpManager;
 use super::session::{self, SessionStore};
+use super::skills::{self, SkillMeta};
+use super::subagents::{self, SubagentDef, SubagentTaskSpec};
 use super::theme::{
     self, BOLD, BORDER_GRAY, CYAN, GRAY, GREEN, MAGENTA, StreamColorizer, WHITE, YELLOW,
 };
 use super::tools::{self, ActiveCommandHandle};
 use super::typeahead::TypeaheadQueue;
 use super::workspace::{self, ProjectRules};
+
+struct TurnRuntimeCtx<'a> {
+    cfg: &'a config::AgentConfig,
+    local_url: &'a str,
+    active_provider: &'a str,
+    skills: &'a [SkillMeta],
+    subagent_defs: &'a [SubagentDef],
+}
 
 const DEFAULT_SYSTEM_PROMPT: &str = "You are NulKast, a concise, accurate local coding assistant. \
 Use the available workspace tools to inspect files before editing them. Make clean, minimal changes.";
@@ -79,8 +89,177 @@ fn update_global_config(f: impl FnOnce(&mut config::AgentConfig)) {
     let _ = config::save_config(&global);
 }
 
+fn reload_session_cfg(
+    workspace: &std::path::Path,
+    prev: &config::AgentConfig,
+) -> config::AgentConfig {
+    let mut next = config::load_merged_config(workspace).0;
+    if prev.subagent_model.is_some() {
+        next.subagent_model = prev.subagent_model.clone();
+    }
+    if prev.economy_mode.is_some() {
+        next.economy_mode = prev.economy_mode.clone();
+    }
+    next
+}
+
 fn is_parallel_readonly_tool(name: &str, mcp: &McpManager) -> bool {
     !mcp.has_tool(name) && matches!(name, "read_file" | "list_dir" | "grep_search" | "repo_map")
+}
+
+fn compose_default_system_prompt(
+    rules: &ProjectRules,
+    skills: &[SkillMeta],
+    cfg: &config::AgentConfig,
+) -> String {
+    workspace::compose_system_prompt_full(
+        DEFAULT_SYSTEM_PROMPT,
+        rules,
+        skills,
+        cfg.effective_economy_mode(),
+    )
+}
+
+fn load_skill_tool_schema(skills: &[SkillMeta]) -> serde_json::Value {
+    let names: String = skills
+        .iter()
+        .take(24)
+        .map(|s| s.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "load_skill",
+            "description": format!(
+                "Load the full SKILL.md workflow instructions and bundled script paths for a named skill on demand. Available: [{names}]."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Exact skill name from <available_skills>."
+                    }
+                },
+                "required": ["name"]
+            }
+        }
+    })
+}
+
+fn build_active_tool_defs(
+    mode: &str,
+    mcp_mgr: &McpManager,
+    skills: &[SkillMeta],
+    sub_defs: &[SubagentDef],
+    cfg: &config::AgentConfig,
+) -> (Vec<serde_json::Value>, usize) {
+    let defs = match mode {
+        "agent" => {
+            let mut d = tools::builtin_tool_schemas();
+            if !skills.is_empty() {
+                d.push(load_skill_tool_schema(skills));
+            }
+            d.push(subagents::invoke_subagent_tool_schema(sub_defs));
+            d.extend(mcp_mgr.tool_schemas_for_budget(cfg.effective_lazy_mcp()));
+            d
+        }
+        "plan" => {
+            let mut d = tools::readonly_tool_schemas();
+            if !skills.is_empty() {
+                d.push(load_skill_tool_schema(skills));
+            }
+            d.push(subagents::invoke_subagent_tool_schema(sub_defs));
+            d
+        }
+        _ => return (Vec::new(), 0),
+    };
+    let chars: usize = defs.iter().map(|t| t.to_string().len()).sum();
+    (defs, (chars / 3).max(250))
+}
+
+/// Poll `ActiveCommandHandle` every 10ms while a child shell process is running so the under-input
+/// `TaskTray` badge switches live from `bash` -> `pid:<N>` as soon as `spawn()` sets the PID.
+fn spawn_pid_badge_watcher(
+    active_cmd: ActiveCommandHandle,
+    tray: TaskTray,
+    task_id: u64,
+) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        let mut last_pid = 0u32;
+        while !stop_bg.load(Ordering::Relaxed) {
+            let pid = active_cmd.get();
+            if pid != 0 && pid != last_pid {
+                last_pid = pid;
+                tray.update_badge(task_id, format!("pid:{pid}"));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    });
+    (stop, handle)
+}
+
+fn parse_invoke_subagent_specs(args: &serde_json::Value) -> Result<Vec<SubagentTaskSpec>, String> {
+    if let Some(arr) = args.get("tasks").and_then(|v| v.as_array())
+        && !arr.is_empty()
+    {
+        let mut specs = Vec::with_capacity(arr.len().min(6));
+        for item in arr.iter().take(6) {
+            let prompt = item
+                .get("prompt")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "each item in `tasks` must include a non-empty `prompt`".to_string()
+                })?;
+            let role = item
+                .get("role")
+                .and_then(|v| v.as_str())
+                .unwrap_or("research")
+                .to_string();
+            let model_override = item
+                .get("model")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            specs.push(SubagentTaskSpec {
+                role,
+                prompt: prompt.to_string(),
+                model_override,
+            });
+        }
+        return Ok(specs);
+    }
+    let prompt = args
+        .get("prompt")
+        .or_else(|| args.get("task"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "missing `prompt` (or non-empty `tasks` array) for `invoke_subagent`".to_string()
+        })?;
+    let role = args
+        .get("role")
+        .and_then(|v| v.as_str())
+        .unwrap_or("research")
+        .to_string();
+    let model_override = args
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Ok(vec![SubagentTaskSpec {
+        role,
+        prompt: prompt.to_string(),
+        model_override,
+    }])
 }
 
 /// Non-blockingly drain piped `stdin` ONLY when `stdin` is not a TTY and already has readable bytes
@@ -148,6 +327,19 @@ fn read_piped_stdin_nonblocking() -> Option<String> {
 pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
     let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let (mut cfg, ws_cfg_path) = config::load_merged_config(&workspace);
+    if let Some(ref sm) = args.subagent_model {
+        let trimmed_sm = sm.trim();
+        cfg.subagent_model = if trimmed_sm.is_empty() || trimmed_sm.eq_ignore_ascii_case("inherit")
+        {
+            None
+        } else {
+            Some(trimmed_sm.to_string())
+        };
+    }
+    if let Some(ref econ_raw) = args.economy {
+        let norm = config::normalize_economy_mode(econ_raw)?;
+        cfg.economy_mode = Some(norm);
+    }
 
     // Support `-m provider/model` shorthand (e.g. `nk -m corp/gpt-4.1`) AND unified numeric `-m <N>`
     // matching the exact `[1]..[N]` numbering from `nk list` / `/list`!
@@ -253,10 +445,6 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
         .or(cfg.max_steps)
         .unwrap_or(config::DEFAULT_MAX_STEPS);
     let mut max_tokens_override: Option<usize> = args.max_tokens.or(cfg.max_tokens);
-    let auto_compact_pct: u8 = cfg
-        .auto_compact_pct
-        .unwrap_or(config::DEFAULT_AUTO_COMPACT_PCT)
-        .clamp(50, 95);
     let mut temperature: f32 = match args.temp.as_deref() {
         Some(raw) => config::parse_temperature(raw)?.unwrap_or(config::DEFAULT_TEMPERATURE),
         None => provider_cfg
@@ -274,9 +462,15 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
     } else {
         ProjectRules::default()
     };
+    let mut skills: Vec<SkillMeta> = if custom_system.is_none() && cfg.effective_skills_enabled() {
+        skills::discover_skills(&workspace, &cfg.extra_skill_dirs)
+    } else {
+        Vec::new()
+    };
+    let mut subagent_defs: Vec<SubagentDef> = subagents::discover_subagents(&workspace);
     let system_prompt = custom_system
         .clone()
-        .unwrap_or_else(|| workspace::compose_system_prompt(DEFAULT_SYSTEM_PROMPT, &project_rules));
+        .unwrap_or_else(|| compose_default_system_prompt(&project_rules, &skills, &cfg));
 
     let store = SessionStore::open_default().ok();
     let mut messages: Vec<serde_json::Value> = vec![serde_json::json!({
@@ -344,20 +538,8 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
     };
     let mut last_prompt_tokens: Option<usize> = None;
 
-    let build_tools = |m: &str, mcp_mgr: &McpManager| -> (Vec<serde_json::Value>, usize) {
-        let defs = match m {
-            "agent" => {
-                let mut d = tools::builtin_tool_schemas();
-                d.extend_from_slice(mcp_mgr.tool_schemas());
-                d
-            }
-            "plan" => tools::readonly_tool_schemas(),
-            _ => return (Vec::new(), 0),
-        };
-        let chars: usize = defs.iter().map(|t| t.to_string().len()).sum();
-        (defs, (chars / 3).max(250))
-    };
-    let (mut tool_defs, mut tool_schema_tokens) = build_tools(&mode, &mcp);
+    let (mut tool_defs, mut tool_schema_tokens) =
+        build_active_tool_defs(&mode, &mcp, &skills, &subagent_defs, &cfg);
 
     // Single-shot `-p` execution (supports piped stdin: `git diff | nk -p "review this"`)
     if let Some(raw_prompt) = args.prompt.clone() {
@@ -365,6 +547,13 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
             format!("{raw_prompt}\n\n<stdin>\n{piped}\n</stdin>")
         } else {
             raw_prompt
+        };
+        let rt_ctx = TurnRuntimeCtx {
+            cfg: &cfg,
+            local_url: &args.url,
+            active_provider: &active_provider,
+            skills: &skills,
+            subagent_defs: &subagent_defs,
         };
         run_agent_turn(
             &client,
@@ -386,7 +575,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
             &effort,
             temperature,
             max_tokens_override,
-            auto_compact_pct,
+            &rt_ctx,
             max_steps,
             &prompt,
             &mut pending_images,
@@ -484,11 +673,31 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
             )
         );
     }
+    if !skills.is_empty() || !subagent_defs.is_empty() || cfg.effective_economy_mode() != "off" {
+        let sub_m = cfg.subagent_model.as_deref().unwrap_or("inherit");
+        let econ = cfg.effective_economy_mode();
+        let econ_tag = if econ != "off" {
+            format!(" · economy: {econ}")
+        } else {
+            String::new()
+        };
+        println!(
+            "{bar} {}",
+            theme::paint(
+                GRAY,
+                &format!(
+                    "skills: {} progressive · subagents: {} (model: {sub_m}){econ_tag}",
+                    skills.len(),
+                    subagent_defs.len()
+                )
+            )
+        );
+    }
     println!(
         "{bar} {}\n",
         theme::paint(
             GRAY,
-            "/help · @file · !cmd / !!cmd · Tab complete · Shift-Tab mode · Alt-M steer · ^O verbose · Esc stop"
+            "/help · /agents · /skills · /economy · @file · !cmd · Tab complete · Shift-Tab mode · Alt-M steer · Esc stop"
         )
     );
     if let Some(res) = resume_banner {
@@ -516,7 +725,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
         let dock_mode = dock.current_mode();
         if dock_mode != mode {
             mode = dock_mode;
-            let (defs, toks) = build_tools(&mode, &mcp);
+            let (defs, toks) = build_active_tool_defs(&mode, &mcp, &skills, &subagent_defs, &cfg);
             tool_defs = defs;
             tool_schema_tokens = toks;
         }
@@ -545,6 +754,8 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                     &dock,
                     &verbose,
                     &typeahead,
+                    12_000,
+                    false,
                     None,
                 );
             }
@@ -567,6 +778,8 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                     &dock,
                     &verbose,
                     &typeahead,
+                    cfg.effective_tool_max_chars(),
+                    cfg.effective_smart_tool_filter(),
                     Some(&mut pending_shell_context),
                 );
             }
@@ -600,7 +813,8 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                     } else {
                         "agent".to_string()
                     };
-                    let (defs, toks) = build_tools(&mode, &mcp);
+                    let (defs, toks) =
+                        build_active_tool_defs(&mode, &mcp, &skills, &subagent_defs, &cfg);
                     tool_defs = defs;
                     tool_schema_tokens = toks;
                     dock.set_meta(short_model(&model), mode.clone());
@@ -608,7 +822,8 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                 }
                 "/plan" | "/planning" => {
                     mode = "plan".to_string();
-                    let (defs, toks) = build_tools(&mode, &mcp);
+                    let (defs, toks) =
+                        build_active_tool_defs(&mode, &mcp, &skills, &subagent_defs, &cfg);
                     tool_defs = defs;
                     tool_schema_tokens = toks;
                     dock.set_meta(short_model(&model), mode.clone());
@@ -706,8 +921,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                         arg.to_ascii_lowercase().as_str(),
                         "clear" | "reset" | "default" | "off" | "none"
                     ) {
-                        let restored =
-                            workspace::compose_system_prompt(DEFAULT_SYSTEM_PROMPT, &project_rules);
+                        let restored = compose_default_system_prompt(&project_rules, &skills, &cfg);
                         if let Some(first) = messages.first_mut()
                             && first.get("role").and_then(|v| v.as_str()) == Some("system")
                         {
@@ -770,7 +984,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                     }
                 }
                 "/list" => {
-                    cfg = config::load_merged_config(&workspace).0;
+                    cfg = reload_session_cfg(&workspace, &cfg);
                     let entries = super::commands::collect_all_models(&cfg, &args.url).await;
                     super::commands::print_categorized_models(
                         &entries,
@@ -779,7 +993,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                     );
                 }
                 "/provider" => {
-                    cfg = config::load_merged_config(&workspace).0;
+                    cfg = reload_session_cfg(&workspace, &cfg);
                     if arg.is_empty() {
                         println!(
                             "Active provider: {} ({})",
@@ -819,7 +1033,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                         {
                             println!("{}", theme::err_msg(&e));
                         } else {
-                            cfg = config::load_merged_config(&workspace).0;
+                            cfg = reload_session_cfg(&workspace, &cfg);
                             if let Some(updated) = cfg.providers.get(&active_provider) {
                                 provider_cfg = updated.clone();
                                 if let Ok(c) = NkClient::from_provider(
@@ -889,7 +1103,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                             theme::paint(CYAN, &active_provider)
                         );
                     } else {
-                        cfg = config::load_merged_config(&workspace).0;
+                        cfg = reload_session_cfg(&workspace, &cfg);
                         let mut target_arg = arg.to_string();
                         let mut switched_ok = true;
                         if let Ok(idx) = arg.trim().parse::<usize>()
@@ -1250,8 +1464,10 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                         tool_schema_tokens,
                         last_prompt_tokens,
                         known_max_ctx,
-                        auto_compact_pct,
+                        cfg.effective_auto_compact_pct(),
                         &project_rules,
+                        &skills,
+                        &cfg,
                         &pending_shell_context,
                         &pending_images,
                     );
@@ -1267,7 +1483,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                     if arg.eq_ignore_ascii_case("reload") && custom_system.is_none() {
                         project_rules = workspace::load_project_rules(&workspace);
                         let updated_sys =
-                            workspace::compose_system_prompt(DEFAULT_SYSTEM_PROMPT, &project_rules);
+                            compose_default_system_prompt(&project_rules, &skills, &cfg);
                         if let Some(first) = messages.first_mut()
                             && first.get("role").and_then(|v| v.as_str()) == Some("system")
                         {
@@ -1324,9 +1540,10 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                             Ok(()) => {
                                 if custom_system.is_none() {
                                     project_rules = workspace::load_project_rules(&workspace);
-                                    let updated_sys = workspace::compose_system_prompt(
-                                        DEFAULT_SYSTEM_PROMPT,
+                                    let updated_sys = compose_default_system_prompt(
                                         &project_rules,
+                                        &skills,
+                                        &cfg,
                                     );
                                     if let Some(first) = messages.first_mut()
                                         && first.get("role").and_then(|v| v.as_str())
@@ -1372,7 +1589,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                     }
                 }
                 "/shake" => {
-                    let n = session::shake_messages(&mut messages, 4);
+                    let n = session::shake_messages(&mut messages, cfg.effective_shake_keep_tail());
                     last_prompt_tokens = None;
                     if known_max_ctx > 0 {
                         let est = session::estimate_messages_tokens_with_tools(
@@ -1534,6 +1751,525 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                         side.clear();
                     }
                 }
+                "/skills" | "/skill" => {
+                    let is_plural = cmd == "/skills";
+                    if arg.is_empty() || (is_plural && arg.eq_ignore_ascii_case("list")) {
+                        if skills.is_empty() {
+                            println!(
+                                "  No progressive `SKILL.md` skills found (checked `.nk/skills/*/SKILL.md`, `.agents/skills/*/SKILL.md`, `~/.nk/skills/*/SKILL.md`).\n  Create one with `{}`.",
+                                theme::paint(YELLOW, "/skill new <name> [description]")
+                            );
+                        } else {
+                            let full_toks: usize = skills.iter().map(|s| s.approx_tokens).sum();
+                            let idx_toks = skills.len() * 18;
+                            println!(
+                                "{}  {}",
+                                theme::paint(
+                                    &format!("{BOLD}{CYAN}"),
+                                    &format!("Progressive Skills ({})", skills.len())
+                                ),
+                                theme::paint(
+                                    GRAY,
+                                    &format!(
+                                        "(~{idx_toks} tok indexed vs ~{full_toks} tok full — loaded on demand via `load_skill`)"
+                                    )
+                                )
+                            );
+                            for s in &skills {
+                                println!(
+                                    "  • {} {} {} — {}",
+                                    theme::paint(GREEN, &s.name),
+                                    theme::paint(CYAN, &format!("[{}]", s.scope.label())),
+                                    theme::paint(GRAY, &format!("(~{} tok)", s.approx_tokens)),
+                                    s.description
+                                );
+                            }
+                        }
+                    } else if arg.eq_ignore_ascii_case("reload") {
+                        skills = if custom_system.is_none() && cfg.effective_skills_enabled() {
+                            skills::discover_skills(&workspace, &cfg.extra_skill_dirs)
+                        } else {
+                            Vec::new()
+                        };
+                        if custom_system.is_none()
+                            && let Some(first) = messages.first_mut()
+                            && first.get("role").and_then(|v| v.as_str()) == Some("system")
+                        {
+                            first["content"] = serde_json::Value::String(
+                                compose_default_system_prompt(&project_rules, &skills, &cfg),
+                            );
+                        }
+                        let (defs, toks) =
+                            build_active_tool_defs(&mode, &mcp, &skills, &subagent_defs, &cfg);
+                        tool_defs = defs;
+                        tool_schema_tokens = toks;
+                        println!(
+                            "{}",
+                            theme::ok_msg(&format!(
+                                "Reloaded {} progressive skill(s).",
+                                skills.len()
+                            ))
+                        );
+                    } else if let Some(rest_new) = arg
+                        .strip_prefix("new")
+                        .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+                    {
+                        let trimmed_new = rest_new.trim();
+                        if trimmed_new.is_empty() {
+                            println!(
+                                "{}",
+                                theme::warn_msg("Usage: /skill new <name> [1-line description]")
+                            );
+                        } else {
+                            let mut sp = trimmed_new.splitn(2, char::is_whitespace);
+                            let sname = sp.next().unwrap_or("");
+                            let sdesc = sp.next().map(str::trim).filter(|s| !s.is_empty());
+                            match skills::scaffold_skill(&workspace, sname, sdesc) {
+                                Ok(path) => {
+                                    if custom_system.is_none() && cfg.effective_skills_enabled() {
+                                        skills = skills::discover_skills(
+                                            &workspace,
+                                            &cfg.extra_skill_dirs,
+                                        );
+                                        if let Some(first) = messages.first_mut()
+                                            && first.get("role").and_then(|v| v.as_str())
+                                                == Some("system")
+                                        {
+                                            first["content"] = serde_json::Value::String(
+                                                compose_default_system_prompt(
+                                                    &project_rules,
+                                                    &skills,
+                                                    &cfg,
+                                                ),
+                                            );
+                                        }
+                                    }
+                                    let (defs, toks) = build_active_tool_defs(
+                                        &mode,
+                                        &mcp,
+                                        &skills,
+                                        &subagent_defs,
+                                        &cfg,
+                                    );
+                                    tool_defs = defs;
+                                    tool_schema_tokens = toks;
+                                    println!(
+                                        "{}",
+                                        theme::ok_msg(&format!(
+                                            "Created skill -> {}",
+                                            path.display()
+                                        ))
+                                    );
+                                }
+                                Err(e) => println!("{}", theme::err_msg(&e)),
+                            }
+                        }
+                    } else {
+                        match skills::load_skill_body(&skills, arg, cfg.effective_tool_max_chars())
+                        {
+                            Ok((sum, body)) => {
+                                println!(
+                                    "{} {}\n{}",
+                                    theme::paint(&format!("{BOLD}{CYAN}"), "Skill:"),
+                                    theme::paint(GREEN, &sum),
+                                    body
+                                );
+                            }
+                            Err(e) => println!("{}", theme::err_msg(&e)),
+                        }
+                    }
+                }
+                "/agents" => {
+                    if arg.is_empty() || arg.eq_ignore_ascii_case("list") {
+                        let def_sub_m = cfg
+                            .subagent_model
+                            .as_deref()
+                            .unwrap_or("inherit (active main model)");
+                        println!(
+                            "{}  {}",
+                            theme::paint(
+                                &format!("{BOLD}{CYAN}"),
+                                &format!("Subagents ({})", subagent_defs.len())
+                            ),
+                            theme::paint(GRAY, &format!("(default subagent_model: {def_sub_m})"))
+                        );
+                        for d in &subagent_defs {
+                            let rw = if d.read_only { "ro" } else { "rw" };
+                            let eff_m = d
+                                .model
+                                .as_deref()
+                                .or(cfg.subagent_model.as_deref())
+                                .unwrap_or("inherit");
+                            println!(
+                                "  • {} {} {} {} — {}",
+                                theme::paint(GREEN, &d.name),
+                                theme::paint(YELLOW, &format!("[{rw}]")),
+                                theme::paint(MAGENTA, &format!("model={eff_m}")),
+                                theme::paint(GRAY, &format!("({})", d.source)),
+                                d.description
+                            );
+                        }
+                    } else if arg.eq_ignore_ascii_case("reload") {
+                        subagent_defs = subagents::discover_subagents(&workspace);
+                        let (defs, toks) =
+                            build_active_tool_defs(&mode, &mcp, &skills, &subagent_defs, &cfg);
+                        tool_defs = defs;
+                        tool_schema_tokens = toks;
+                        println!(
+                            "{}",
+                            theme::ok_msg(&format!(
+                                "Reloaded {} subagent definition(s).",
+                                subagent_defs.len()
+                            ))
+                        );
+                    } else if let Some(rest_new) = arg
+                        .strip_prefix("new")
+                        .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+                    {
+                        let trimmed_new = rest_new.trim();
+                        if trimmed_new.is_empty() {
+                            println!(
+                                "{}",
+                                theme::warn_msg("Usage: /agents new <name> [provider/model]")
+                            );
+                        } else {
+                            let mut sp = trimmed_new.splitn(2, char::is_whitespace);
+                            let aname = sp.next().unwrap_or("");
+                            let amodel = sp.next().map(str::trim).filter(|s| !s.is_empty());
+                            match subagents::scaffold_subagent(&workspace, aname, amodel) {
+                                Ok(path) => {
+                                    subagent_defs = subagents::discover_subagents(&workspace);
+                                    let (defs, toks) = build_active_tool_defs(
+                                        &mode,
+                                        &mcp,
+                                        &skills,
+                                        &subagent_defs,
+                                        &cfg,
+                                    );
+                                    tool_defs = defs;
+                                    tool_schema_tokens = toks;
+                                    println!(
+                                        "{}",
+                                        theme::ok_msg(&format!(
+                                            "Created subagent -> {}",
+                                            path.display()
+                                        ))
+                                    );
+                                }
+                                Err(e) => println!("{}", theme::err_msg(&e)),
+                            }
+                        }
+                    } else {
+                        println!(
+                            "{}",
+                            theme::warn_msg(
+                                "Usage: `/agents`, `/agents reload`, `/agents new <name> [prov/model]`, or `/agent <role> <task>`"
+                            )
+                        );
+                    }
+                }
+                "/subagent-model" => {
+                    if arg.is_empty() {
+                        let cur = cfg
+                            .subagent_model
+                            .as_deref()
+                            .unwrap_or("inherit (uses active main model)");
+                        println!(
+                            "  {} {}  {}",
+                            theme::paint(&format!("{BOLD}{CYAN}"), "Subagent Model:"),
+                            theme::paint(MAGENTA, cur),
+                            theme::paint(
+                                GRAY,
+                                "(`/subagent-model local/qwen3.5-9b`, `gemini/gemini-2.5-flash`, or `inherit`)"
+                            )
+                        );
+                    } else if matches!(
+                        arg.to_ascii_lowercase().as_str(),
+                        "inherit" | "default" | "clear" | "off" | "none"
+                    ) {
+                        cfg.subagent_model = None;
+                        update_global_config(|g| g.subagent_model = None);
+                        println!(
+                            "{}",
+                            theme::ok_msg("Subagent model -> inherit (uses active main model)")
+                        );
+                    } else {
+                        let mut valid = true;
+                        if let Some((prov, _)) = cfg.split_provider_model(arg)
+                            && let Err(e) = cfg.resolve_provider(Some(prov), &args.url, false)
+                        {
+                            println!("{}", theme::err_msg(&e));
+                            valid = false;
+                        }
+                        if valid {
+                            let val = arg.trim().to_string();
+                            cfg.subagent_model = Some(val.clone());
+                            let val_c = val.clone();
+                            update_global_config(|g| g.subagent_model = Some(val_c));
+                            println!("{}", theme::ok_msg(&format!("Subagent model -> {val}")));
+                        }
+                    }
+                }
+                "/agent" => {
+                    if arg.is_empty() {
+                        println!(
+                            "{}",
+                            theme::warn_msg(
+                                "Usage: /agent [--model <prov/m>] <role> <task>  (see `/agents` for roles)"
+                            )
+                        );
+                    } else {
+                        let mut rest = arg;
+                        let mut inline_model: Option<String> = None;
+                        if let Some(after_flag) = rest
+                            .strip_prefix("--model ")
+                            .or_else(|| rest.strip_prefix("-m "))
+                        {
+                            let mut mp = after_flag.trim_start().splitn(2, char::is_whitespace);
+                            inline_model = mp
+                                .next()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
+                            rest = mp.next().unwrap_or("").trim();
+                        }
+                        let mut parts = rest.splitn(2, char::is_whitespace);
+                        let role = parts.next().unwrap_or("").trim();
+                        let task_prompt = parts.next().unwrap_or("").trim();
+                        if role.is_empty() || task_prompt.is_empty() {
+                            println!(
+                                "{}",
+                                theme::warn_msg(
+                                    "Usage: /agent [--model <prov/m>] <role> <task>  (e.g. `/agent research find where DECSTBM scroll region is set`)"
+                                )
+                            );
+                        } else {
+                            let cancel = Arc::new(AtomicBool::new(false));
+                            let detail =
+                                Arc::new(Mutex::new(format!("subagent `{role}`: {task_prompt}")));
+                            dock.set_status(&format!("subagent `{role}` running..."));
+                            dock.render_status_line(
+                                verbose.load(Ordering::Relaxed),
+                                &typeahead,
+                                true,
+                            );
+                            let guard = dock.spawn_stream_hotkey_guard(
+                                Arc::clone(&cancel),
+                                Arc::clone(&verbose),
+                                typeahead.clone(),
+                                active_cmd.clone(),
+                                detail,
+                            );
+                            let outcomes = subagents::run_subagents_parallel(
+                                vec![SubagentTaskSpec {
+                                    role: role.to_string(),
+                                    prompt: task_prompt.to_string(),
+                                    model_override: inline_model,
+                                }],
+                                &subagent_defs,
+                                &skills,
+                                &cfg,
+                                &args.url,
+                                &active_provider,
+                                &client,
+                                &model,
+                                &mode,
+                                auto_yes,
+                                &workspace,
+                                &dock.tray(),
+                                &cancel,
+                                cfg.effective_tool_max_chars(),
+                                cfg.effective_smart_tool_filter(),
+                            )
+                            .await;
+                            if let Some((stop, handle)) = guard {
+                                stop.store(true, Ordering::Relaxed);
+                                let _ = handle.join();
+                            }
+                            dock.set_idle();
+                            if let Some(res) = outcomes.into_iter().next() {
+                                match res {
+                                    Ok(out) => {
+                                        println!(
+                                            "\n{} {}\n{}",
+                                            theme::paint(
+                                                MAGENTA,
+                                                &format!(
+                                                    "[subagent:{} · {}]",
+                                                    out.role, out.model_label
+                                                )
+                                            ),
+                                            theme::paint(
+                                                GRAY,
+                                                &format!(
+                                                    "({} step(s) · {} tool(s) · ~{} isolated tok)",
+                                                    out.steps,
+                                                    out.tool_calls,
+                                                    out.child_tokens_used
+                                                )
+                                            ),
+                                            out.output
+                                        );
+                                    }
+                                    Err(e) => println!("{}", theme::err_msg(&e)),
+                                }
+                            }
+                        }
+                    }
+                }
+                "/tasks" => {
+                    let active = dock.tray().active_entries();
+                    let recent = dock.tray().recent_completed();
+                    if active.is_empty() && recent.is_empty() {
+                        println!(
+                            "  No active or completed tool/subagent tasks yet in this session."
+                        );
+                    } else {
+                        if !active.is_empty() {
+                            println!(
+                                "{}",
+                                theme::paint(
+                                    &format!("{BOLD}{CYAN}"),
+                                    &format!("Active Tasks ({})", active.len())
+                                )
+                            );
+                            for e in &active {
+                                println!(
+                                    "  • [{} · {}] {} ({:.1}s)",
+                                    theme::paint(YELLOW, &e.label),
+                                    theme::paint(CYAN, &e.badge),
+                                    e.activity,
+                                    e.started_at.elapsed().as_secs_f64()
+                                );
+                            }
+                        }
+                        if !recent.is_empty() {
+                            println!(
+                                "{}",
+                                theme::paint(
+                                    &format!("{BOLD}{CYAN}"),
+                                    &format!("Recent Completed Tasks ({})", recent.len())
+                                )
+                            );
+                            for r in recent.iter().rev().take(12) {
+                                let dur = if r.duration_ms >= 1000 {
+                                    format!("{:.1}s", r.duration_ms as f64 / 1000.0)
+                                } else {
+                                    format!("{}ms", r.duration_ms)
+                                };
+                                let tok_note = if r.tokens_used > 0 {
+                                    format!(" · ~{} tok", r.tokens_used)
+                                } else {
+                                    String::new()
+                                };
+                                println!(
+                                    "  • [{} · {}] {}  {}",
+                                    theme::paint(GREEN, &r.label),
+                                    theme::paint(CYAN, &r.badge),
+                                    r.summary,
+                                    theme::paint(GRAY, &format!("({dur}{tok_note})"))
+                                );
+                            }
+                        }
+                    }
+                }
+                "/economy" => {
+                    if arg.is_empty() {
+                        let econ = cfg.effective_economy_mode();
+                        let saved_filter = tools::tokens_saved_by_filter();
+                        let isolated_sub = subagents::total_isolated_child_tokens();
+                        let full_skill_toks: usize = skills.iter().map(|s| s.approx_tokens).sum();
+                        let idx_skill_toks = skills.len() * 18;
+                        let saved_skills = full_skill_toks.saturating_sub(idx_skill_toks);
+                        println!(
+                            "{}  {}",
+                            theme::paint(&format!("{BOLD}{CYAN}"), "Token Economy Engine"),
+                            theme::paint(YELLOW, &format!("[profile: {econ}]"))
+                        );
+                        println!(
+                            "  Smart Command Filter : {} (~{} tok saved stripping ANSI/progress/test floods)",
+                            if cfg.effective_smart_tool_filter() {
+                                theme::paint(GREEN, "ON")
+                            } else {
+                                theme::paint(GRAY, "OFF")
+                            },
+                            saved_filter
+                        );
+                        println!(
+                            "  Subagent Offloading  : model={} (~{} child tok kept out of main context)",
+                            theme::paint(
+                                MAGENTA,
+                                cfg.subagent_model.as_deref().unwrap_or("inherit")
+                            ),
+                            isolated_sub
+                        );
+                        println!(
+                            "  Progressive Skills   : {} skill(s) (~{} tok indexed vs ~{} tok eager -> ~{} tok saved/turn)",
+                            skills.len(),
+                            idx_skill_toks,
+                            full_skill_toks,
+                            saved_skills
+                        );
+                        println!(
+                            "  Lazy MCP Tool Proxy  : {} · Tool Output Cap: {} chars · Auto-Compact: {}% (shake tail={})",
+                            if cfg.effective_lazy_mcp() {
+                                "ON"
+                            } else {
+                                "OFF"
+                            },
+                            cfg.effective_tool_max_chars(),
+                            cfg.effective_auto_compact_pct(),
+                            cfg.effective_shake_keep_tail()
+                        );
+                        println!(
+                            "  {}",
+                            theme::paint(
+                                GRAY,
+                                "Switch profile: `/economy off` | `/economy balanced` | `/economy aggressive` · route cheap LLM: `/subagent-model local/qwen3.5-9b`"
+                            )
+                        );
+                    } else {
+                        match config::normalize_economy_mode(arg) {
+                            Ok(norm) => {
+                                cfg.economy_mode = Some(norm.clone());
+                                let norm_c = norm.clone();
+                                update_global_config(|g| g.economy_mode = Some(norm_c));
+                                if custom_system.is_none()
+                                    && let Some(first) = messages.first_mut()
+                                    && first.get("role").and_then(|v| v.as_str()) == Some("system")
+                                {
+                                    first["content"] =
+                                        serde_json::Value::String(compose_default_system_prompt(
+                                            &project_rules,
+                                            &skills,
+                                            &cfg,
+                                        ));
+                                }
+                                let (defs, toks) = build_active_tool_defs(
+                                    &mode,
+                                    &mcp,
+                                    &skills,
+                                    &subagent_defs,
+                                    &cfg,
+                                );
+                                tool_defs = defs;
+                                tool_schema_tokens = toks;
+                                println!(
+                                    "{}",
+                                    theme::ok_msg(&format!(
+                                        "Economy mode -> {} (smart_filter={}, lazy_mcp={}, tool_max_chars={}, auto_compact={}%)",
+                                        norm,
+                                        cfg.effective_smart_tool_filter(),
+                                        cfg.effective_lazy_mcp(),
+                                        cfg.effective_tool_max_chars(),
+                                        cfg.effective_auto_compact_pct()
+                                    ))
+                                );
+                            }
+                            Err(e) => println!("{}", theme::err_msg(&e)),
+                        }
+                    }
+                }
                 "/parallel" => {
                     if arg.is_empty() {
                         println!(
@@ -1553,42 +2289,74 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                                 tasks.len()
                             ))
                         );
-                        let mut handles = Vec::new();
-                        for (i, task) in tasks.into_iter().enumerate() {
-                            let c = client.clone();
-                            let m = model.clone();
-                            handles.push(tokio::spawn(async move {
-                                let msgs = vec![
-                                    serde_json::json!({"role": "system", "content": "Concise subagent worker. Return only the key result."}),
-                                    serde_json::json!({"role": "user", "content": task.clone()}),
-                                ];
-                                let cancel = Arc::new(AtomicBool::new(false));
-                                let res = c.stream_chat(&m, &msgs, None, Some(0.4), 512, Some("low"), &cancel, |_| {}, || {}, |_| {}).await;
-                                (i + 1, task, res.map(|r| r.content))
-                            }));
+                        let specs: Vec<SubagentTaskSpec> = tasks
+                            .iter()
+                            .map(|t| SubagentTaskSpec {
+                                role: "research".to_string(),
+                                prompt: t.clone(),
+                                model_override: None,
+                            })
+                            .collect();
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        let detail =
+                            Arc::new(Mutex::new(format!("parallel subagents ({})", specs.len())));
+                        dock.set_status(&format!(
+                            "running {} parallel subagent(s)...",
+                            specs.len()
+                        ));
+                        dock.render_status_line(verbose.load(Ordering::Relaxed), &typeahead, true);
+                        let guard = dock.spawn_stream_hotkey_guard(
+                            Arc::clone(&cancel),
+                            Arc::clone(&verbose),
+                            typeahead.clone(),
+                            active_cmd.clone(),
+                            detail,
+                        );
+                        let outcomes = subagents::run_subagents_parallel(
+                            specs,
+                            &subagent_defs,
+                            &skills,
+                            &cfg,
+                            &args.url,
+                            &active_provider,
+                            &client,
+                            &model,
+                            &mode,
+                            auto_yes,
+                            &workspace,
+                            &dock.tray(),
+                            &cancel,
+                            cfg.effective_tool_max_chars(),
+                            cfg.effective_smart_tool_filter(),
+                        )
+                        .await;
+                        if let Some((stop, handle)) = guard {
+                            stop.store(true, Ordering::Relaxed);
+                            let _ = handle.join();
                         }
-                        let show_think = verbose.load(Ordering::Relaxed);
-                        for h in handles {
-                            if let Ok((idx, task, res)) = h.await {
-                                match res {
-                                    Ok(txt) => {
-                                        let display = if show_think {
-                                            txt.trim().to_string()
-                                        } else {
-                                            session::strip_think_blocks(&txt)
-                                        };
-                                        println!(
-                                            "\n{} {}\n{}",
-                                            theme::paint(CYAN, &format!("[subagent #{idx}]")),
-                                            task,
-                                            display
-                                        );
-                                    }
-                                    Err(e) => println!(
-                                        "{}",
-                                        theme::err_msg(&format!("[subagent #{idx}] {e}"))
-                                    ),
+                        dock.set_idle();
+                        for (i, (task, res)) in tasks.into_iter().zip(outcomes).enumerate() {
+                            let idx = i + 1;
+                            match res {
+                                Ok(out) => {
+                                    println!(
+                                        "\n{} {} {}\n{}",
+                                        theme::paint(CYAN, &format!("[subagent #{idx}]")),
+                                        task,
+                                        theme::paint(
+                                            GRAY,
+                                            &format!(
+                                                "({} · {} tools)",
+                                                out.model_label, out.tool_calls
+                                            )
+                                        ),
+                                        out.output
+                                    );
                                 }
+                                Err(e) => println!(
+                                    "{}",
+                                    theme::err_msg(&format!("[subagent #{idx}] {e}"))
+                                ),
                             }
                         }
                     }
@@ -1596,14 +2364,20 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                 "/mcp" => {
                     if arg == "reload" {
                         mcp = McpManager::load_for_workspace(&workspace);
-                        let (defs, toks) = build_tools(&mode, &mcp);
+                        let (defs, toks) =
+                            build_active_tool_defs(&mode, &mcp, &skills, &subagent_defs, &cfg);
                         tool_defs = defs;
                         tool_schema_tokens = toks;
                     }
                     println!(
-                        "MCP servers: {:?} ({} tools)",
+                        "MCP servers: {:?} ({} tools{})",
                         mcp.server_names(),
-                        mcp.tool_schemas().len()
+                        mcp.tool_schemas().len(),
+                        if cfg.effective_lazy_mcp() && mcp.tool_schemas().len() > 1 {
+                            " -> collapsed to 1 lazy proxy"
+                        } else {
+                            ""
+                        }
                     );
                 }
                 "/image" => {
@@ -1751,10 +2525,12 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                 "/config" | "/settings" => {
                     super::commands::print_effective_config(&workspace);
                     println!(
-                        "  {} model={} · provider={} · mode={} · effort={} · temp={:.2} · max_tokens={} · ctx={} · compact={}%",
+                        "  {} model={} · provider={} · subagent_model={} · economy={} · mode={} · effort={} · temp={:.2} · max_tokens={} · ctx={} · compact={}%",
                         theme::paint(GRAY, "Live session:"),
                         model,
                         active_provider,
+                        cfg.subagent_model.as_deref().unwrap_or("inherit"),
+                        cfg.effective_economy_mode(),
                         mode,
                         effort,
                         temperature,
@@ -1765,7 +2541,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                                 config::effort_max_tokens(&effort)
                             )),
                         format_ctx_short(known_max_ctx),
-                        auto_compact_pct,
+                        cfg.effective_auto_compact_pct(),
                     );
                 }
                 "/diag" => {
@@ -1820,6 +2596,13 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
         }
 
         let effective_user_prompt = pending_plan_prompt.as_deref().unwrap_or(trimmed);
+        let rt_ctx = TurnRuntimeCtx {
+            cfg: &cfg,
+            local_url: &args.url,
+            active_provider: &active_provider,
+            skills: &skills,
+            subagent_defs: &subagent_defs,
+        };
         if let Err(e) = run_agent_turn(
             &client,
             &model,
@@ -1840,7 +2623,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
             &effort,
             temperature,
             max_tokens_override,
-            auto_compact_pct,
+            &rt_ctx,
             max_steps,
             effective_user_prompt,
             &mut pending_images,
@@ -1904,7 +2687,7 @@ async fn run_agent_turn(
     effort: &str,
     temperature: f32,
     max_tokens_override: Option<usize>,
-    auto_compact_pct: u8,
+    rt: &TurnRuntimeCtx<'_>,
     max_steps: usize,
     user_text: &str,
     pending_images: &mut Vec<String>,
@@ -1912,6 +2695,9 @@ async fn run_agent_turn(
     known_max_ctx: &mut usize,
     last_prompt_tokens: &mut Option<usize>,
 ) -> Result<(), String> {
+    let auto_compact_pct = rt.cfg.effective_auto_compact_pct();
+    let tool_max_chars = rt.cfg.effective_tool_max_chars();
+    let smart_filter = rt.cfg.effective_smart_tool_filter();
     ckpt.begin_turn_with_messages(messages.len());
 
     // Lazily create a SQLite session on the first real user turn so opening/exiting `nk`
@@ -2475,15 +3261,41 @@ async fn run_agent_turn(
                     }
 
                     let mut handles = Vec::with_capacity(n);
+                    let tray = dock.tray();
                     for tc in burst {
                         let ws_owned = workspace.to_path_buf();
                         let name_owned = tc.name.clone();
                         let parsed_args: serde_json::Value = serde_json::from_str(&tc.arguments)
                             .unwrap_or_else(|_| serde_json::json!({}));
+                        let arg_hint = parsed_args
+                            .get("path")
+                            .or_else(|| parsed_args.get("query"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(".");
+                        let tray_guard = tray.begin(
+                            TrayTaskKind::Tool,
+                            name_owned.clone(),
+                            "ro",
+                            arg_hint.to_string(),
+                        );
                         handles.push(tokio::task::spawn_blocking(move || {
-                            tools::execute_tool(&ws_owned, &name_owned, &parsed_args, None)
+                            let res = tools::execute_tool_with_opts(
+                                &ws_owned,
+                                &name_owned,
+                                &parsed_args,
+                                None,
+                                tool_max_chars,
+                                smart_filter,
+                            );
+                            let sum = match &res {
+                                Ok((s, _)) => s.clone(),
+                                Err(e) => format!("error: {e}"),
+                            };
+                            tray_guard.finish(sum, 0);
+                            res
                         }));
                     }
+                    dock.refresh_force();
 
                     let mut results = Vec::with_capacity(n);
                     for h in handles {
@@ -2493,6 +3305,7 @@ async fn run_agent_turn(
                         };
                         results.push(r);
                     }
+                    dock.refresh_force();
                     if !dock.is_dock_active() {
                         dock.clear_status_line();
                     }
@@ -2669,6 +3482,28 @@ async fn run_agent_turn(
                         .unwrap_or(0);
                     (format!("read_turn: #{id}"), format!("read_turn(#{id})"))
                 }
+                "load_skill" => {
+                    let sname = parsed_args
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    (format!("skill: {sname}"), format!("load_skill({sname})"))
+                }
+                "invoke_subagent" => {
+                    let label = if let Some(arr) =
+                        parsed_args.get("tasks").and_then(|v| v.as_array())
+                        && !arr.is_empty()
+                    {
+                        format!("{} parallel subagents", arr.len())
+                    } else {
+                        let r = parsed_args
+                            .get("role")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("research");
+                        format!("subagent:{r}")
+                    };
+                    (label.clone(), format!("invoke_subagent({label})"))
+                }
                 other => (
                     format!("tool: {other}"),
                     format!("{other}({})", tc.arguments),
@@ -2689,12 +3524,111 @@ async fn run_agent_turn(
                     Arc::clone(&active_detail),
                 );
             }
-            let exec_res = if tc.name == "search_history" {
+            let exec_res = if tc.name == "load_skill" {
+                let sname = parsed_args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let tg = dock
+                    .tray()
+                    .begin(TrayTaskKind::Tool, "load_skill", "skill", sname);
+                dock.refresh_force();
+                let res = skills::load_skill_body(rt.skills, sname, tool_max_chars);
+                let sum = match &res {
+                    Ok((s, _)) => s.clone(),
+                    Err(e) => format!("error: {e}"),
+                };
+                tg.finish(sum, 0);
+                dock.refresh_force();
+                res
+            } else if tc.name == "invoke_subagent" {
+                match parse_invoke_subagent_specs(&parsed_args) {
+                    Ok(specs) => {
+                        let count = specs.len();
+                        let outcomes = subagents::run_subagents_parallel(
+                            specs,
+                            rt.subagent_defs,
+                            rt.skills,
+                            rt.cfg,
+                            rt.local_url,
+                            rt.active_provider,
+                            client,
+                            model,
+                            mode,
+                            *auto_yes,
+                            workspace,
+                            &dock.tray(),
+                            &tool_cancel,
+                            tool_max_chars,
+                            smart_filter,
+                        )
+                        .await;
+                        dock.refresh_force();
+                        let mut sections = Vec::with_capacity(outcomes.len());
+                        let mut total_steps = 0usize;
+                        let mut total_sub_tools = 0usize;
+                        let mut total_child_tok = 0usize;
+                        let mut models_used = Vec::new();
+                        for (idx, item) in outcomes.into_iter().enumerate() {
+                            match item {
+                                Ok(out) => {
+                                    total_steps += out.steps;
+                                    total_sub_tools += out.tool_calls;
+                                    total_child_tok += out.child_tokens_used;
+                                    if !models_used.contains(&out.model_label) {
+                                        models_used.push(out.model_label.clone());
+                                    }
+                                    let task_preview: String = out
+                                        .prompt
+                                        .lines()
+                                        .next()
+                                        .unwrap_or(&out.prompt)
+                                        .chars()
+                                        .take(80)
+                                        .collect();
+                                    sections.push(format!(
+                                        "<subagent_result index=\"{}\" role=\"{}\" model=\"{}\" task={:?} steps=\"{}\" tool_calls=\"{}\">\n{}\n</subagent_result>",
+                                        idx + 1,
+                                        out.role,
+                                        out.model_label,
+                                        task_preview,
+                                        out.steps,
+                                        out.tool_calls,
+                                        out.output
+                                    ));
+                                }
+                                Err(e) => {
+                                    sections.push(format!(
+                                        "<subagent_error index=\"{}\">{e}</subagent_error>",
+                                        idx + 1
+                                    ));
+                                }
+                            }
+                        }
+                        let m_badge = if models_used.is_empty() {
+                            "none".to_string()
+                        } else {
+                            models_used.join(",")
+                        };
+                        Ok((
+                            format!(
+                                "{count} subagent(s) [{m_badge}] · {total_steps} step(s), {total_sub_tools} tool(s), ~{total_child_tok} child tok"
+                            ),
+                            sections.join("\n\n"),
+                        ))
+                    }
+                    Err(e) => Err(e),
+                }
+            } else if tc.name == "search_history" {
                 let q = parsed_args
                     .get("query")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                if let Some(st) = store
+                let tg = dock
+                    .tray()
+                    .begin(TrayTaskKind::Tool, "search_history", "sqlite", q);
+                dock.refresh_force();
+                let res = if let Some(st) = store
                     && !session_id.is_empty()
                 {
                     st.search_history(session_id, q, 10).map(|hits| {
@@ -2722,7 +3656,15 @@ async fn run_agent_turn(
                     })
                 } else {
                     Ok(("0 turn(s)".into(), "No active SQLite session store.".into()))
-                }
+                };
+                tg.finish(
+                    res.as_ref()
+                        .map(|(s, _)| s.clone())
+                        .unwrap_or_else(|e| format!("error: {e}")),
+                    0,
+                );
+                dock.refresh_force();
+                res
             } else if tc.name == "read_turn" {
                 let id = parsed_args
                     .get("turn_id")
@@ -2754,10 +3696,79 @@ async fn run_agent_turn(
                     Err(e) => Err(e),
                 }
             } else if mcp.has_tool(&tc.name) {
-                mcp.call_tool(&tc.name, &parsed_args)
-                    .map(|out| ("mcp ok".to_string(), out))
+                let tg =
+                    dock.tray()
+                        .begin(TrayTaskKind::Tool, tc.name.clone(), "mcp", &tc.arguments);
+                dock.refresh_force();
+                let res = mcp
+                    .call_tool(&tc.name, &parsed_args)
+                    .map(|out| ("mcp ok".to_string(), out));
+                tg.finish(
+                    res.as_ref()
+                        .map(|(s, _)| s.clone())
+                        .unwrap_or_else(|e| format!("error: {e}")),
+                    0,
+                );
+                dock.refresh_force();
+                res
+            } else if tc.name == "run_command" {
+                let cmd_str = parsed_args
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let short_cmd: String = cmd_str.chars().take(60).collect();
+                let tray = dock.tray();
+                let tg = tray.begin(TrayTaskKind::Command, "cmd", "bash", short_cmd);
+                let (pid_stop, pid_handle) =
+                    spawn_pid_badge_watcher(active_cmd.clone(), tray, tg.id());
+                dock.refresh_force();
+                let res = tools::execute_tool_with_opts(
+                    workspace,
+                    &tc.name,
+                    &parsed_args,
+                    Some(active_cmd),
+                    tool_max_chars,
+                    smart_filter,
+                );
+                pid_stop.store(true, Ordering::Relaxed);
+                let _ = pid_handle.join();
+                tg.finish(
+                    res.as_ref()
+                        .map(|(s, _)| s.clone())
+                        .unwrap_or_else(|e| format!("error: {e}")),
+                    0,
+                );
+                dock.refresh_force();
+                res
             } else {
-                tools::execute_tool(workspace, &tc.name, &parsed_args, Some(active_cmd))
+                let hint = parsed_args
+                    .get("path")
+                    .or_else(|| parsed_args.get("query"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(".");
+                let tg = dock.tray().begin(
+                    TrayTaskKind::Tool,
+                    tc.name.clone(),
+                    if is_write { "rw" } else { "ro" },
+                    hint,
+                );
+                dock.refresh_force();
+                let res = tools::execute_tool_with_opts(
+                    workspace,
+                    &tc.name,
+                    &parsed_args,
+                    Some(active_cmd),
+                    tool_max_chars,
+                    smart_filter,
+                );
+                tg.finish(
+                    res.as_ref()
+                        .map(|(s, _)| s.clone())
+                        .unwrap_or_else(|e| format!("error: {e}")),
+                    0,
+                );
+                dock.refresh_force();
+                res
             };
             if !dock.is_dock_active() {
                 dock.clear_status_line();
@@ -2927,6 +3938,7 @@ fn print_resume_summary(
 }
 
 /// Run a `pi.dev`-style interactive shell escape (`!!cmd` local-only, or `!cmd` attached to next prompt).
+#[allow(clippy::too_many_arguments)]
 fn run_interactive_shell_escape(
     workspace: &std::path::Path,
     sh_cmd: &str,
@@ -2934,10 +3946,17 @@ fn run_interactive_shell_escape(
     dock: &DockTerminal,
     verbose: &Arc<AtomicBool>,
     typeahead: &TypeaheadQueue,
+    tool_max_chars: usize,
+    smart_filter: bool,
     attach_ctx: Option<&mut Vec<String>>,
 ) {
     let cancel = Arc::new(AtomicBool::new(false));
     let detail = Arc::new(Mutex::new(format!("shell: {sh_cmd}")));
+    let short_cmd: String = sh_cmd.chars().take(60).collect();
+    let tray = dock.tray();
+    let tg = tray.begin(TrayTaskKind::Command, "shell", "bash", short_cmd);
+    let (pid_stop, pid_handle) = spawn_pid_badge_watcher(active_cmd.clone(), tray, tg.id());
+    dock.refresh_force();
     let guard = dock.spawn_stream_hotkey_guard(
         Arc::clone(&cancel),
         Arc::clone(verbose),
@@ -2945,16 +3964,27 @@ fn run_interactive_shell_escape(
         active_cmd.clone(),
         detail,
     );
-    let res = tools::execute_tool(
+    let res = tools::execute_tool_with_opts(
         workspace,
         "run_command",
         &serde_json::json!({"command": sh_cmd}),
         Some(active_cmd),
+        tool_max_chars,
+        smart_filter,
     );
+    pid_stop.store(true, Ordering::Relaxed);
+    let _ = pid_handle.join();
     if let Some((stop, handle)) = guard {
         stop.store(true, Ordering::Relaxed);
         let _ = handle.join();
     }
+    tg.finish(
+        res.as_ref()
+            .map(|(s, _)| s.clone())
+            .unwrap_or_else(|e| format!("error: {e}")),
+        0,
+    );
+    dock.refresh_force();
     if cancel.load(Ordering::Relaxed) {
         println!("{}", theme::warn_msg("Shell command cancelled (Esc)."));
         return;
@@ -3002,6 +4032,8 @@ fn print_context_dashboard(
     max_ctx: usize,
     auto_compact_pct: u8,
     project_rules: &ProjectRules,
+    skills: &[SkillMeta],
+    cfg: &config::AgentConfig,
     pending_shell: &[String],
     pending_images: &[String],
 ) {
@@ -3046,10 +4078,22 @@ fn print_context_dashboard(
             project_rules.est_tokens
         )
     };
+    let skills_note = if skills.is_empty() {
+        String::new()
+    } else {
+        let full_sk: usize = skills.iter().map(|s| s.approx_tokens).sum();
+        format!(
+            " · skills: {} (~{} tok idx vs ~{} tok full)",
+            skills.len(),
+            skills.len() * 18,
+            full_sk
+        )
+    };
     println!(
-        "  System + Rules : ~{:>6} tok  (rules: {})",
+        "  System + Rules : ~{:>6} tok  (rules: {}{})",
         b.system_tokens,
-        theme::paint(CYAN, &rules_note)
+        theme::paint(CYAN, &rules_note),
+        theme::paint(GRAY, &skills_note)
     );
     println!("  Tool Schemas   : ~{:>6} tok", b.tool_schema_tokens);
     println!(
@@ -3064,9 +4108,15 @@ fn print_context_dashboard(
         "  Tool Outputs   : ~{:>6} tok  ({} msg(s), {} shaken/superseded)",
         b.tool_output_tokens, b.tool_msgs, b.shaken_or_superseded
     );
+    println!(
+        "  Token Economy  : profile={} · filter_saved=~{} tok · subagent_isolated=~{} tok",
+        theme::paint(YELLOW, cfg.effective_economy_mode()),
+        tools::tokens_saved_by_filter(),
+        subagents::total_isolated_child_tokens()
+    );
     let threshold_tok = (max_ctx * auto_compact_pct as usize) / 100;
     println!(
-        "  Auto-Compact   : {}% (~{} tok) · `/shake` or `/compact` manually anytime",
+        "  Auto-Compact   : {}% (~{} tok) · `/shake`, `/compact`, or `/economy` anytime",
         auto_compact_pct,
         format_ctx_short(threshold_tok)
     );
@@ -3088,13 +4138,13 @@ fn print_help() {
             theme::paint(WHITE, desc)
         )
     };
-    println!(
-        "\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n\n{}\n{}\n{}\n{}\n",
+    let lines = [
+        String::new(),
         hdr("Models & Engine"),
         row("/model [#|name|prov/m]", "Switch & save default model"),
         row(
             "/provider [name|discover]",
-            "List, switch, or discover gateway providers"
+            "List, switch, or discover gateway providers",
         ),
         row("/list", "List categorized models across all providers"),
         row("/pull <spec>", "Pull Ollama or Hugging Face GGUF"),
@@ -3102,75 +4152,106 @@ fn print_help() {
         row("/ctx [auto|16k|128k|1M]", "Show or set context window"),
         row(
             "/effort [off..xhigh]",
-            "Set reasoning effort (alias: /think)"
+            "Set reasoning effort (alias: /think)",
         ),
         row(
             "/temp [0.0..2.0|default]",
-            "Show or set sampling temperature"
+            "Show or set sampling temperature",
         ),
         row("/tokens [N | auto]", "Show or cap max generation tokens"),
+        String::new(),
+        hdr("Subagents, Skills & Token Economy"),
+        row(
+            "/agents [reload|new ...]",
+            "List or scaffold `.nk/agents/*.md` subagents",
+        ),
+        row(
+            "/agent <role> <task>",
+            "Run tool-using subagent (live under-input tray!)",
+        ),
+        row(
+            "/subagent-model [prov/m]",
+            "Route subagents to a fast/free LLM (`inherit` resets)",
+        ),
+        row("/parallel a ; b", "Run parallel research subagents"),
+        row(
+            "/skills | /skill <name>",
+            "Progressive SKILL.md list, view, or `/skill new ...`",
+        ),
+        row(
+            "/tasks",
+            "Inspect live & recent processes, tools & subagents",
+        ),
+        row(
+            "/economy [off|balanced|max]",
+            "Configurable token-saving filters & compaction",
+        ),
+        String::new(),
         hdr("Context & Sessions"),
         row("/context", "Visual context window & token breakdown"),
         row(
             "/shake | /compact",
-            "Mask old tools | structured summary compaction"
+            "Mask old tools | structured summary compaction",
         ),
         row("/sessions", "List recent SQLite sessions"),
         row(
             "/continue | /resume",
-            "Resume latest or named session (alias: /switch)"
+            "Resume latest or named session (alias: /switch)",
         ),
         row("/history <query>", "FTS5 + substring recall (/turn <id>)"),
         row(
             "/export [path.html|.md]",
-            "Export session transcript (alias: /share)"
+            "Export session transcript (alias: /share)",
         ),
         row("/btw <question>", "Side tangent without polluting context"),
         row("/clear | /new", "Reset current conversation context"),
+        String::new(),
         hdr("Workflow & Controls"),
         row(
             "/mode [agent|plan|ask]",
-            "Switch mode (or Shift-Tab live in prompt)"
+            "Switch mode (or Shift-Tab live in prompt)",
         ),
         row("/plan [task]", "Read-only research & step-by-step planning"),
         row("/map [path]", "Structural workspace symbol & file map"),
         row(
             "/rules [reload] | /init",
-            "Inspect/reload AGENTS.md rules | scaffold AGENTS.md"
+            "Inspect/reload AGENTS.md rules | scaffold AGENTS.md",
         ),
         row(
             "/diff | /undo | /redo",
-            "Inspect diff, surgical undo, or redo turn edits"
+            "Inspect diff, surgical undo, or redo turn edits",
         ),
         row(
             "/rewind [N]",
-            "Roll back last N turn(s) in chat & workspace"
+            "Roll back last N turn(s) in chat & workspace",
         ),
         row(
             "/config",
-            "Inspect effective global + repo config (redacted)"
+            "Inspect effective global + repo config (redacted)",
         ),
-        row("/parallel a ; b", "Dispatch parallel subagent workers"),
         row(
             "/mcp [reload] | /image",
-            "Reload MCP servers | attach image"
+            "Reload MCP servers | attach image",
         ),
         row(
             "/verbose | /yes | /steps",
-            "Verbose (^O) | auto-approve | step limit"
+            "Verbose (^O) | auto-approve | step limit",
         ),
+        String::new(),
         hdr("Developer Shorthands & Keys"),
         row(
             "@path/file.rs[:10-40]",
-            "Inline file/range/dir attach (Tab autocompletes)"
+            "Inline file/range/dir attach (Tab autocompletes)",
         ),
         row(
             "!<cmd>  |  !!<cmd>",
-            "Run shell & attach to prompt | local-only shell"
+            "Run shell & attach to prompt | local-only shell",
         ),
         row(
             "Ctrl-G | Ctrl-W | Alt-M",
-            "Edit in $EDITOR | delete word | live mid-turn steer"
+            "Edit in $EDITOR | delete word | live mid-turn steer",
         ),
-    );
+        String::new(),
+    ];
+    println!("{}", lines.join("\n"));
 }

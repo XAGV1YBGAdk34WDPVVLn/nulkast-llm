@@ -8,6 +8,8 @@ pub mod dock;
 pub mod mcp;
 pub mod repl;
 pub mod session;
+pub mod skills;
+pub mod subagents;
 pub mod theme;
 pub mod tools;
 pub mod typeahead;
@@ -77,6 +79,14 @@ pub struct AgentArgs {
     /// Custom system prompt override
     #[arg(long)]
     pub system: Option<String>,
+
+    /// Default model or `provider/model` used for subagents (e.g. `local/qwen3.5-9b`, `gemini/gemini-2.5-flash`)
+    #[arg(long = "subagent-model")]
+    pub subagent_model: Option<String>,
+
+    /// Token-saving economy profile: `off` | `balanced` | `aggressive`
+    #[arg(long)]
+    pub economy: Option<String>,
 }
 
 pub async fn run_agent(args: AgentArgs) -> Result<(), String> {

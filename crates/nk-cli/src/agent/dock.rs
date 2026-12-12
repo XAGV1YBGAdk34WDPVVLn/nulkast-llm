@@ -20,6 +20,163 @@ use super::typeahead::TypeaheadQueue;
 
 const SPINNER_FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayTaskKind {
+    Command,
+    Tool,
+    Subagent,
+}
+
+#[derive(Debug, Clone)]
+pub struct TrayEntry {
+    pub id: u64,
+    pub kind: TrayTaskKind,
+    pub label: String,
+    pub badge: String,
+    pub activity: String,
+    pub started_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompletedTaskRecord {
+    pub label: String,
+    pub badge: String,
+    pub summary: String,
+    pub duration_ms: u64,
+    pub tokens_used: usize,
+}
+
+#[derive(Debug, Default)]
+struct TaskTrayInner {
+    next_id: u64,
+    active: Vec<TrayEntry>,
+    recent: VecDeque<CompletedTaskRecord>,
+}
+
+/// Thread-safe registry of live background processes, tools, and subagents rendered
+/// directly underneath the pinned input bar (`agy`-style live activity tray).
+#[derive(Debug, Clone, Default)]
+pub struct TaskTray {
+    inner: Arc<Mutex<TaskTrayInner>>,
+}
+
+impl TaskTray {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn begin(
+        &self,
+        kind: TrayTaskKind,
+        label: impl Into<String>,
+        badge: impl Into<String>,
+        activity: impl Into<String>,
+    ) -> TrayTaskGuard {
+        let mut id = 0u64;
+        if let Ok(mut g) = self.inner.lock() {
+            g.next_id = g.next_id.wrapping_add(1).max(1);
+            id = g.next_id;
+            g.active.push(TrayEntry {
+                id,
+                kind,
+                label: label.into(),
+                badge: badge.into(),
+                activity: activity.into(),
+                started_at: Instant::now(),
+            });
+        }
+        TrayTaskGuard {
+            tray: self.clone(),
+            id,
+            finished: false,
+        }
+    }
+
+    pub fn update_activity(&self, id: u64, activity: impl Into<String>) {
+        if let Ok(mut g) = self.inner.lock()
+            && let Some(e) = g.active.iter_mut().find(|x| x.id == id)
+        {
+            e.activity = activity.into();
+        }
+    }
+
+    pub fn update_badge(&self, id: u64, badge: impl Into<String>) {
+        if let Ok(mut g) = self.inner.lock()
+            && let Some(e) = g.active.iter_mut().find(|x| x.id == id)
+        {
+            e.badge = badge.into();
+        }
+    }
+
+    fn complete(&self, id: u64, summary: Option<String>, tokens_used: usize) {
+        if let Ok(mut g) = self.inner.lock()
+            && let Some(pos) = g.active.iter().position(|x| x.id == id)
+        {
+            let entry = g.active.remove(pos);
+            let sum = summary.unwrap_or(entry.activity);
+            if g.recent.len() >= 24 {
+                g.recent.pop_front();
+            }
+            g.recent.push_back(CompletedTaskRecord {
+                label: entry.label,
+                badge: entry.badge,
+                summary: sum,
+                duration_ms: entry.started_at.elapsed().as_millis() as u64,
+                tokens_used,
+            });
+        }
+    }
+
+    pub fn active_entries(&self) -> Vec<TrayEntry> {
+        self.inner
+            .lock()
+            .map(|g| g.active.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.inner.lock().map(|g| g.active.len()).unwrap_or(0)
+    }
+
+    pub fn recent_completed(&self) -> Vec<CompletedTaskRecord> {
+        self.inner
+            .lock()
+            .map(|g| g.recent.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
+/// RAII guard for a live row in the under-input activity tray (auto-removes on `Drop`).
+pub struct TrayTaskGuard {
+    tray: TaskTray,
+    id: u64,
+    finished: bool,
+}
+
+impl TrayTaskGuard {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn set_activity(&self, activity: impl Into<String>) {
+        self.tray.update_activity(self.id, activity);
+    }
+
+    pub fn finish(mut self, summary: impl Into<String>, tokens_used: usize) {
+        self.finished = true;
+        self.tray
+            .complete(self.id, Some(summary.into()), tokens_used);
+    }
+}
+
+impl Drop for TrayTaskGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.tray.complete(self.id, None, 0);
+        }
+    }
+}
+
 #[cfg(unix)]
 mod tty_ffi {
     use std::mem::MaybeUninit;
@@ -519,6 +676,7 @@ struct DockState {
     rows: usize,
     cols: usize,
     input_rows: usize,
+    tray_rows: usize,
     reading_input: bool,
     busy: bool,
     awaiting_approval: Option<String>,
@@ -533,8 +691,9 @@ struct DockState {
     last_top: String,
     last_inp: String,
     last_bot: String,
+    last_tray: Vec<String>,
     last_status: String,
-    last_layout: (usize, usize, usize),
+    last_layout: (usize, usize, usize, usize),
     last_render: Instant,
 }
 
@@ -543,15 +702,29 @@ impl DockState {
         self.last_top.clear();
         self.last_inp.clear();
         self.last_bot.clear();
+        self.last_tray.clear();
         self.last_status.clear();
-        self.last_layout = (0, 0, 0);
+        self.last_layout = (0, 0, 0, 0);
     }
     fn max_input_rows(&self) -> usize {
-        self.rows.saturating_sub(6).div_ceil(2).clamp(1, 6)
+        self.rows
+            .saturating_sub(6 + self.tray_rows)
+            .div_ceil(2)
+            .clamp(1, 6)
+    }
+
+    fn max_tray_rows(&self) -> usize {
+        if self.rows >= 18 {
+            4
+        } else if self.rows >= 13 {
+            2
+        } else {
+            0
+        }
     }
 
     fn dock_rows(&self) -> usize {
-        3 + self.input_rows
+        3 + self.input_rows + self.tray_rows
     }
 
     fn transcript_bottom_row(&self) -> usize {
@@ -567,11 +740,99 @@ impl DockState {
     }
 
     fn bottom_border_row(&self) -> usize {
-        self.rows.saturating_sub(1).max(4)
+        (self.input_top_row() + self.input_rows).min(self.rows.saturating_sub(1).max(4))
+    }
+
+    fn tray_top_row(&self) -> usize {
+        self.bottom_border_row() + 1
     }
 
     fn status_row(&self) -> usize {
         self.rows.max(5)
+    }
+
+    /// Resize the DECSTBM scroll region smoothly when live processes/subagents enter or leave the under-input tray.
+    /// Returns optional ANSI sequence to write BEFORE drawing the dock rows.
+    fn sync_tray_rows_seq(&mut self, desired_active: usize) -> Option<String> {
+        let target = desired_active.min(self.max_tray_rows());
+        if target == self.tray_rows || self.reading_input {
+            return None;
+        }
+        let old_tray = self.tray_rows;
+        let old_tb = self.transcript_bottom_row();
+        let old_div = self.divider_row();
+        self.tray_rows = target;
+        self.invalidate_frame();
+        let new_tb = self.transcript_bottom_row();
+        let new_div = self.divider_row();
+        let st_r = self.status_row();
+        let mut seq = String::with_capacity(128);
+        if target > old_tray {
+            let delta = target - old_tray;
+            // Scroll existing transcript upward by `delta` lines so expanding tray never hides streamed lines!
+            seq.push_str(&format!("\x1b[{old_tb};1H{}", "\n".repeat(delta)));
+            seq.push_str(&format!("\x1b[1;{new_tb}r"));
+            for r in new_div..st_r {
+                seq.push_str(&format!("\x1b[{r};1H\x1b[2K"));
+            }
+            seq.push_str(&format!("\x1b[{new_tb};1H"));
+        } else {
+            for r in old_div..st_r {
+                seq.push_str(&format!("\x1b[{r};1H\x1b[2K"));
+            }
+            seq.push_str(&format!("\x1b[1;{new_tb}r\x1b[{old_tb};1H"));
+        }
+        Some(seq)
+    }
+
+    fn format_tray_rows(&self, entries: &[TrayEntry]) -> Vec<String> {
+        if self.tray_rows == 0 || entries.is_empty() {
+            return Vec::new();
+        }
+        let max_c = self.cols.saturating_sub(1).max(20);
+        let mut rows_out = Vec::with_capacity(self.tray_rows);
+        let overflow = entries.len() > self.tray_rows;
+        let show_n = if overflow {
+            self.tray_rows.saturating_sub(1).max(1)
+        } else {
+            entries.len().min(self.tray_rows)
+        };
+
+        for (idx, e) in entries.iter().take(show_n).enumerate() {
+            let spin = SPINNER_FRAMES[(self.spinner_idx + idx * 3) % SPINNER_FRAMES.len()];
+            let elapsed = e.started_at.elapsed().as_secs_f64();
+            let (icon_col, badge_col) = match e.kind {
+                TrayTaskKind::Command => (MAGENTA, YELLOW),
+                TrayTaskKind::Tool => (CYAN, GRAY),
+                TrayTaskKind::Subagent => (GREEN, MAGENTA),
+            };
+            let tag = if e.badge.is_empty() {
+                format!("[{}]", e.label)
+            } else {
+                format!("[{} · {}]", e.label, e.badge)
+            };
+            let timer = format!("{elapsed:>4.1}s");
+            // Reserve columns for `  ⠋ <tag>  <activity>  <timer>`
+            let fixed_cols = 4 + tag.chars().count() + 2 + timer.chars().count() + 2;
+            let act_avail = max_c.saturating_sub(fixed_cols).max(8);
+            let clean_act = e.activity.replace(['\n', '\r'], " ");
+            let fitted_act = fit_plain(&clean_act, act_avail);
+            let pad = act_avail.saturating_sub(fitted_act.chars().count());
+            rows_out.push(format!(
+                "  {icon_col}{spin}{RESET} {BOLD}{badge_col}{tag}{RESET}  {WHITE}{fitted_act}{RESET}{}  {GRAY}{timer}{RESET}",
+                " ".repeat(pad)
+            ));
+        }
+        if overflow && rows_out.len() < self.tray_rows {
+            let extra = entries.len() - show_n;
+            rows_out.push(format!(
+                "  {BORDER_GRAY}⋯ +{extra} more active task(s) running in parallel (/tasks){RESET}"
+            ));
+        }
+        while rows_out.len() < self.tray_rows {
+            rows_out.push(String::new());
+        }
+        rows_out
     }
 
     fn format_input_line(&self, typeahead: &TypeaheadQueue) -> (String, bool) {
@@ -683,7 +944,12 @@ impl DockState {
     /// Build a minimal row-diffed ANSI update for the pinned bottom dock.
     /// During steady streaming/spinner ticks, ONLY Row `H` (status bar, ~95 bytes) is emitted instead
     /// of rewriting all 4 dock rows (~600 bytes) on every tick!
-    fn build_dock_diff(&mut self, verbose: bool, typeahead: &TypeaheadQueue) -> Option<String> {
+    fn build_dock_diff(
+        &mut self,
+        verbose: bool,
+        typeahead: &TypeaheadQueue,
+        tray_entries: &[TrayEntry],
+    ) -> Option<String> {
         let cols = self.cols.max(20);
         let rule_len = cols.saturating_sub(1).max(1);
         let q_cnt = typeahead.queued_count();
@@ -767,14 +1033,22 @@ impl DockState {
             format!("{inp_color}{input_plain}{RESET}")
         };
 
+        let desired_tray = if tray_entries.is_empty() {
+            0
+        } else {
+            tray_entries.len().min(self.max_tray_rows())
+        };
+        let resize_prefix = self.sync_tray_rows_seq(desired_tray);
+
         let div_r = self.divider_row();
         let inp_r = self.input_top_row();
         let bot_r = self.bottom_border_row();
+        let tray_top_r = self.tray_top_row();
         let st_r = self.status_row();
-        let cur_layout = (div_r, inp_r, st_r);
+        let cur_layout = (div_r, inp_r, bot_r, st_r);
         let layout_changed = cur_layout != self.last_layout;
 
-        let mut body = String::with_capacity(256);
+        let mut body = String::with_capacity(384);
         if layout_changed || top_border != self.last_top {
             body.push_str(&format!("\x1b[{div_r};1H\x1b[2K{top_border}"));
             self.last_top = top_border;
@@ -783,19 +1057,45 @@ impl DockState {
             body.push_str(&format!("\x1b[{inp_r};1H\x1b[2K{inp_row_content}"));
             self.last_inp = inp_row_content;
         }
-        if layout_changed || rule != self.last_bot {
-            body.push_str(&format!("\x1b[{bot_r};1H\x1b[2K{rule}"));
-            self.last_bot = rule;
+        let bot_border_line = if self.tray_rows > 0 {
+            let label = format!(" active tasks ({}) ", tray_entries.len());
+            let rem = rule_len.saturating_sub(label.chars().count() + 2);
+            format!(
+                "{BORDER_GRAY}──{CYAN}{label}{BORDER_GRAY}{}{RESET}",
+                "─".repeat(rem)
+            )
+        } else {
+            rule
+        };
+        if layout_changed || bot_border_line != self.last_bot {
+            body.push_str(&format!("\x1b[{bot_r};1H\x1b[2K{bot_border_line}"));
+            self.last_bot = bot_border_line;
+        }
+        if self.tray_rows > 0 {
+            let tray_lines = self.format_tray_rows(tray_entries);
+            if self.last_tray.len() != self.tray_rows {
+                self.last_tray = vec![String::new(); self.tray_rows];
+            }
+            for (slot, tline) in tray_lines.into_iter().enumerate() {
+                let tr = tray_top_r + slot;
+                if tr < st_r && (layout_changed || self.last_tray.get(slot) != Some(&tline)) {
+                    body.push_str(&format!("\x1b[{tr};1H\x1b[2K{tline}"));
+                    self.last_tray[slot] = tline;
+                }
+            }
+        } else if !self.last_tray.is_empty() {
+            self.last_tray.clear();
         }
         if layout_changed || status_bar != self.last_status {
             body.push_str(&format!("\x1b[{st_r};1H\x1b[2K{status_bar}"));
             self.last_status = status_bar;
         }
         self.last_layout = cur_layout;
-        if body.is_empty() {
-            return None;
+        match resize_prefix {
+            Some(pref) => Some(format!("{pref}\x1b7{body}\x1b8")),
+            None if body.is_empty() => None,
+            None => Some(format!("\x1b7{body}\x1b8")),
         }
-        Some(format!("\x1b7{body}\x1b8"))
     }
 }
 
@@ -808,6 +1108,7 @@ pub struct DockTerminal {
     workspace: std::path::PathBuf,
     active: Arc<AtomicBool>,
     state: Arc<Mutex<DockState>>,
+    tray: TaskTray,
     typeahead: TypeaheadQueue,
     verbose: Arc<AtomicBool>,
     history: VecDeque<String>,
@@ -844,6 +1145,7 @@ impl DockTerminal {
                 rows,
                 cols,
                 input_rows: 1,
+                tray_rows: 0,
                 reading_input: false,
                 busy: false,
                 awaiting_approval: None,
@@ -858,10 +1160,12 @@ impl DockTerminal {
                 last_top: String::new(),
                 last_inp: String::new(),
                 last_bot: String::new(),
+                last_tray: Vec::new(),
                 last_status: String::new(),
-                last_layout: (0, 0, 0),
+                last_layout: (0, 0, 0, 0),
                 last_render: now - Duration::from_secs(1),
             })),
+            tray: TaskTray::new(),
             typeahead: TypeaheadQueue::new(),
             verbose: Arc::new(AtomicBool::new(false)),
             history: VecDeque::new(),
@@ -880,6 +1184,10 @@ impl DockTerminal {
 
     pub fn set_workspace(&mut self, ws: std::path::PathBuf) {
         self.workspace = ws;
+    }
+
+    pub fn tray(&self) -> TaskTray {
+        self.tray.clone()
     }
 
     pub fn current_mode(&self) -> String {
@@ -922,13 +1230,19 @@ impl DockTerminal {
 
         let active_bg = Arc::clone(&self.active);
         let state_bg = Arc::clone(&self.state);
+        let tray_bg = self.tray.clone();
         let ta_bg = self.typeahead.clone();
         let v_bg = Arc::clone(&self.verbose);
         let stop_bg = Arc::clone(&self.stop_tick);
         self.tick_thread = Some(thread::spawn(move || {
             let mut ticks = 0u32;
             while !stop_bg.load(Ordering::Relaxed) {
-                let is_busy_now = state_bg.lock().map(|s| s.busy).unwrap_or(false);
+                let has_tray = tray_bg.active_count() > 0;
+                let is_busy_now = has_tray
+                    || state_bg
+                        .lock()
+                        .map(|s| s.busy || s.tray_rows > 0)
+                        .unwrap_or(false);
                 // Sleep 500ms while idle (near-zero CPU while reading/typing), 180ms while busy for smooth spinner.
                 thread::sleep(Duration::from_millis(if is_busy_now { 180 } else { 500 }));
                 if stop_bg.load(Ordering::Relaxed) || !active_bg.load(Ordering::Relaxed) {
@@ -953,13 +1267,13 @@ impl DockTerminal {
                             resized = true;
                         }
                     }
-                    if st.busy {
+                    if st.busy || tray_bg.active_count() > 0 || st.tray_rows > 0 {
                         st.spinner_idx = st.spinner_idx.wrapping_add(1);
                         need_refresh = true;
                     }
                 }
                 if resized || need_refresh {
-                    Self::refresh_shared(&active_bg, &state_bg, &ta_bg, &v_bg, resized);
+                    Self::refresh_shared(&active_bg, &state_bg, &tray_bg, &ta_bg, &v_bg, resized);
                 }
             }
         }));
@@ -993,6 +1307,7 @@ impl DockTerminal {
     fn refresh_shared(
         active: &AtomicBool,
         state: &Mutex<DockState>,
+        tray: &TaskTray,
         typeahead: &TypeaheadQueue,
         verbose: &AtomicBool,
         force: bool,
@@ -1001,15 +1316,20 @@ impl DockTerminal {
             return;
         }
         let v_now = verbose.load(Ordering::Relaxed);
+        let entries = tray.active_entries();
         let frame_opt = {
             let Ok(mut st) = state.lock() else {
                 return;
             };
             let now = Instant::now();
-            if !force && now.duration_since(st.last_render) < Duration::from_millis(120) {
+            let layout_mismatch = entries.len().min(st.max_tray_rows()) != st.tray_rows;
+            if !force
+                && !layout_mismatch
+                && now.duration_since(st.last_render) < Duration::from_millis(120)
+            {
                 return;
             }
-            let diff = st.build_dock_diff(v_now, typeahead);
+            let diff = st.build_dock_diff(v_now, typeahead, &entries);
             if diff.is_some() {
                 st.last_render = now;
             }
@@ -1026,6 +1346,7 @@ impl DockTerminal {
         Self::refresh_shared(
             &self.active,
             &self.state,
+            &self.tray,
             &self.typeahead,
             &self.verbose,
             true,
@@ -1113,7 +1434,14 @@ impl DockTerminal {
     pub fn render_status_line(&mut self, verbose: bool, typeahead: &TypeaheadQueue, force: bool) {
         if self.active.load(Ordering::Relaxed) {
             self.verbose.store(verbose, Ordering::Relaxed);
-            Self::refresh_shared(&self.active, &self.state, typeahead, &self.verbose, force);
+            Self::refresh_shared(
+                &self.active,
+                &self.state,
+                &self.tray,
+                typeahead,
+                &self.verbose,
+                force,
+            );
             return;
         }
         // Fallback when DECSTBM dock is inactive (e.g. non-interactive `-p` single-prompt mode on a TTY)
@@ -1823,6 +2151,7 @@ impl DockTerminal {
             let stop_bg = Arc::clone(&stop);
             let active_bg = Arc::clone(&self.active);
             let state_bg = Arc::clone(&self.state);
+            let tray_bg = self.tray.clone();
             let handle = thread::spawn(move || {
                 let Some(_guard) = tty_ffi::RawModeGuard::enter(false) else {
                     return;
@@ -1902,7 +2231,9 @@ impl DockTerminal {
                         break;
                     }
                     if touched {
-                        Self::refresh_shared(&active_bg, &state_bg, &typeahead, &verbose, true);
+                        Self::refresh_shared(
+                            &active_bg, &state_bg, &tray_bg, &typeahead, &verbose, true,
+                        );
                     }
                 }
             });
@@ -1952,6 +2283,7 @@ mod tests {
             rows: 30,
             cols: 100,
             input_rows: 1,
+            tray_rows: 0,
             reading_input: false,
             busy: true,
             awaiting_approval: None,
@@ -1966,8 +2298,9 @@ mod tests {
             last_top: String::new(),
             last_inp: String::new(),
             last_bot: String::new(),
+            last_tray: Vec::new(),
             last_status: String::new(),
-            last_layout: (0, 0, 0),
+            last_layout: (0, 0, 0, 0),
             last_render: Instant::now(),
         };
         let (inp, has_draft) = st.format_input_line(&ta);
@@ -1978,7 +2311,7 @@ mod tests {
         assert!(status.contains("Loading Qwen4-35B-A3B into GPU..."));
 
         // Row-level diffing: first draw emits all 4 dock rows; spinner tick emits ONLY Row 30!
-        let first = st.build_dock_diff(false, &ta).expect("initial draw");
+        let first = st.build_dock_diff(false, &ta, &[]).expect("initial draw");
         assert!(
             first.contains("\x1b[27;1H")
                 && first.contains("\x1b[28;1H")
@@ -1986,11 +2319,13 @@ mod tests {
                 && first.contains("\x1b[30;1H")
         );
         assert!(
-            st.build_dock_diff(false, &ta).is_none(),
+            st.build_dock_diff(false, &ta, &[]).is_none(),
             "unchanged frame must emit nothing"
         );
         st.spinner_idx += 1;
-        let tick = st.build_dock_diff(false, &ta).expect("spinner tick diff");
+        let tick = st
+            .build_dock_diff(false, &ta, &[])
+            .expect("spinner tick diff");
         assert!(
             tick.contains("\x1b[30;1H"),
             "status row must update on spinner tick"
@@ -2001,6 +2336,39 @@ mod tests {
                 && !tick.contains("\x1b[29;1H"),
             "unchanged borders/input must not redraw on spinner tick"
         );
+
+        // Live Activity Tray expansion under the input bar (2 concurrent tasks -> rows 28 & 29 under input row 26!)
+        let tray = TaskTray::new();
+        let g1 = tray.begin(
+            TrayTaskKind::Command,
+            "cmd",
+            "pid:4120",
+            "cargo test --workspace",
+        );
+        let g2 = tray.begin(
+            TrayTaskKind::Subagent,
+            "sub:research",
+            "local/qwen3.5-9b",
+            "grep_search(ScratchArena) · step 2",
+        );
+        let expanded = st
+            .build_dock_diff(false, &ta, &tray.active_entries())
+            .expect("expanded tray draw");
+        assert_eq!(st.tray_rows, 2);
+        assert!(expanded.contains("active tasks (2)"));
+        assert!(expanded.contains("cargo test --workspace"));
+        assert!(expanded.contains("sub:research · local/qwen3.5-9b"));
+        assert!(expanded.contains("\x1b[28;1H") && expanded.contains("\x1b[29;1H"));
+
+        // Dropping task guards collapses tray back to 0 rows cleanly and records recent tasks!
+        g1.finish("exit 0", 0);
+        drop(g2);
+        let collapsed = st
+            .build_dock_diff(false, &ta, &tray.active_entries())
+            .expect("collapsed tray draw");
+        assert_eq!(st.tray_rows, 0);
+        assert!(!collapsed.contains("active tasks"));
+        assert_eq!(tray.recent_completed().len(), 2);
     }
 
     #[test]
