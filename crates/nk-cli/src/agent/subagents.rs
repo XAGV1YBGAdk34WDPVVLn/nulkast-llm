@@ -385,7 +385,7 @@ pub async fn run_subagents_parallel(
     let max_parallel = specs.len().clamp(1, 6);
     let mut handles = Vec::with_capacity(max_parallel);
 
-    for (idx, spec) in specs.into_iter().take(6).enumerate() {
+    for spec in specs.into_iter().take(6) {
         let role_req = if spec.role.trim().is_empty() {
             "research"
         } else {
@@ -416,6 +416,33 @@ pub async fn run_subagents_parallel(
             &def,
             spec.model_override.as_deref(),
         );
+        let (prov_name, sub_client, sub_model) = match client_res {
+            Ok(triple) => triple,
+            Err(e) => {
+                handles.push(tokio::spawn(async move { Err(e) }));
+                continue;
+            }
+        };
+
+        // Pre-register every subagent row synchronously BEFORE `tokio::spawn` so all concurrent
+        // subagents push the input box upward together on frame 1 (`TaskTray::begin` auto-numbers
+        // duplicate roles like `sub:research`, `sub:research#2`, `sub:research#3`)!
+        let badge = short_badge(&prov_name, &sub_model);
+        let base_label = format!("sub:{}", def.name);
+        let prompt_preview: String = spec
+            .prompt
+            .lines()
+            .next()
+            .unwrap_or(&spec.prompt)
+            .chars()
+            .take(48)
+            .collect();
+        let guard = tray.begin(
+            TrayTaskKind::Subagent,
+            &base_label,
+            &badge,
+            format!("starting: {prompt_preview}"),
+        );
 
         let ws = workspace.to_path_buf();
         let tray_c = tray.clone();
@@ -425,28 +452,7 @@ pub async fn run_subagents_parallel(
         let econ_aggressive = cfg.effective_economy_mode() == "aggressive";
 
         handles.push(tokio::spawn(async move {
-            let (prov_name, sub_client, sub_model) = client_res?;
-            let badge = short_badge(&prov_name, &sub_model);
-            let label = if idx == 0 {
-                format!("sub:{}", def.name)
-            } else {
-                format!("sub:{}#{}", def.name, idx + 1)
-            };
-            let prompt_preview: String = spec
-                .prompt
-                .lines()
-                .next()
-                .unwrap_or(&spec.prompt)
-                .chars()
-                .take(48)
-                .collect();
-            let guard = tray_c.begin(
-                TrayTaskKind::Subagent,
-                &label,
-                &badge,
-                format!("starting: {prompt_preview}"),
-            );
-
+            let sub_badge_tag = format!("sub:{}", def.name);
             let sub_tools = subagent_tool_schemas(allow_writes, !skills_c.is_empty());
             let mut msgs = vec![
                 serde_json::json!({"role": "system", "content": def.system_prompt}),
@@ -524,10 +530,105 @@ pub async fn run_subagents_parallel(
                 asst_obj.insert("tool_calls".into(), serde_json::Value::Array(tc_json));
                 msgs.push(serde_json::Value::Object(asst_obj));
 
-                for tc in &turn.tool_calls {
+                // Execute consecutive read-only subagent tools in parallel AND surface each child
+                // tool / command live in `TaskTray` underneath the input bar!
+                let mut i = 0usize;
+                while i < turn.tool_calls.len() {
                     if cancel_c.load(Ordering::Relaxed) {
                         return Err("subagent cancelled (Esc)".to_string());
                     }
+                    let is_ro_batchable = |name: &str| {
+                        matches!(
+                            name,
+                            "read_file" | "list_dir" | "grep_search" | "repo_map" | "load_skill"
+                        )
+                    };
+                    if is_ro_batchable(&turn.tool_calls[i].name) {
+                        let mut end = i + 1;
+                        while end < turn.tool_calls.len()
+                            && is_ro_batchable(&turn.tool_calls[end].name)
+                        {
+                            end += 1;
+                        }
+                        let batch = &turn.tool_calls[i..end];
+                        if batch.len() >= 2 {
+                            let names_csv = batch
+                                .iter()
+                                .map(|t| t.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            guard.set_activity(format!(
+                                "step {} · {} parallel tools ({names_csv})",
+                                step + 1,
+                                batch.len()
+                            ));
+                            let mut sub_handles = Vec::with_capacity(batch.len());
+                            for tc in batch {
+                                let parsed_args: serde_json::Value =
+                                    serde_json::from_str(&tc.arguments)
+                                        .unwrap_or_else(|_| serde_json::json!({}));
+                                let hint = parsed_args
+                                    .get("path")
+                                    .or_else(|| parsed_args.get("query"))
+                                    .or_else(|| parsed_args.get("name"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or(".");
+                                let child_tg = tray_c.begin(
+                                    TrayTaskKind::Tool,
+                                    tc.name.clone(),
+                                    sub_badge_tag.clone(),
+                                    hint.to_string(),
+                                );
+                                let ws_cl = ws.clone();
+                                let sk_cl = skills_c.clone();
+                                let tname_cl = tc.name.clone();
+                                sub_handles.push(tokio::task::spawn_blocking(move || {
+                                    let res = if tname_cl == "load_skill" {
+                                        let sname = parsed_args
+                                            .get("name")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("");
+                                        load_skill_body(&sk_cl, sname, tool_max_chars)
+                                    } else {
+                                        tools::execute_tool_with_opts(
+                                            &ws_cl,
+                                            &tname_cl,
+                                            &parsed_args,
+                                            None,
+                                            tool_max_chars,
+                                            smart_filter,
+                                        )
+                                    };
+                                    let sum = res
+                                        .as_ref()
+                                        .map(|(s, _)| s.clone())
+                                        .unwrap_or_else(|e| format!("error: {e}"));
+                                    child_tg.finish(sum, 0);
+                                    res
+                                }));
+                            }
+                            for (tc, sh) in batch.iter().zip(sub_handles) {
+                                let exec_res = sh
+                                    .await
+                                    .map_err(|e| format!("subagent tool task panicked: {e}"))?;
+                                tool_calls_used += 1;
+                                let content_out = match exec_res {
+                                    Ok((_, out)) => out,
+                                    Err(e) => format!("ERROR: {e}"),
+                                };
+                                msgs.push(serde_json::json!({
+                                    "role": "tool",
+                                    "tool_call_id": tc.id,
+                                    "name": tc.name,
+                                    "content": content_out
+                                }));
+                            }
+                            i = end;
+                            continue;
+                        }
+                    }
+
+                    let tc = &turn.tool_calls[i];
                     let parsed_args: serde_json::Value = serde_json::from_str(&tc.arguments)
                         .unwrap_or_else(|_| serde_json::json!({}));
                     let arg_hint = parsed_args
@@ -536,7 +637,7 @@ pub async fn run_subagents_parallel(
                         .or_else(|| parsed_args.get("command"))
                         .or_else(|| parsed_args.get("name"))
                         .and_then(|v| v.as_str())
-                        .unwrap_or("");
+                        .unwrap_or(".");
                     guard.set_activity(format!("step {} · {}({arg_hint})", step + 1, tc.name));
 
                     let is_write =
@@ -544,16 +645,91 @@ pub async fn run_subagents_parallel(
                     let exec_res = if is_write && !allow_writes {
                         Err("write tools are disabled for this read-only subagent".to_string())
                     } else if tc.name == "load_skill" {
+                        let child_tg = tray_c.begin(
+                            TrayTaskKind::Tool,
+                            "load_skill",
+                            sub_badge_tag.clone(),
+                            arg_hint.to_string(),
+                        );
                         let sname = parsed_args
                             .get("name")
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
-                        load_skill_body(&skills_c, sname, tool_max_chars)
-                    } else {
+                        let r = load_skill_body(&skills_c, sname, tool_max_chars);
+                        child_tg.finish(
+                            r.as_ref()
+                                .map(|(s, _)| s.clone())
+                                .unwrap_or_else(|e| format!("error: {e}")),
+                            0,
+                        );
+                        r
+                    } else if tc.name == "run_command" {
+                        let short_cmd: String = arg_hint.chars().take(56).collect();
+                        let child_tg = tray_c.begin(
+                            TrayTaskKind::Command,
+                            "cmd",
+                            sub_badge_tag.clone(),
+                            short_cmd,
+                        );
+                        let sub_cmd_handle = tools::ActiveCommandHandle::new();
+                        let cmd_watcher_h = sub_cmd_handle.clone();
+                        let cancel_watcher = Arc::clone(&cancel_c);
+                        let tray_watcher = tray_c.clone();
+                        let sub_tag_w = sub_badge_tag.clone();
+                        let task_id = child_tg.id();
+                        let done_flag = Arc::new(AtomicBool::new(false));
+                        let done_bg = Arc::clone(&done_flag);
+                        let watcher = std::thread::spawn(move || {
+                            let mut last_pid = 0u32;
+                            while !done_bg.load(Ordering::Relaxed) {
+                                if cancel_watcher.load(Ordering::Relaxed) {
+                                    cmd_watcher_h.abort();
+                                    break;
+                                }
+                                let pid = cmd_watcher_h.get();
+                                if pid != 0 && pid != last_pid {
+                                    last_pid = pid;
+                                    tray_watcher
+                                        .update_badge(task_id, format!("{sub_tag_w} · pid:{pid}"));
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(10));
+                            }
+                        });
                         let ws_cl = ws.clone();
                         let tname_cl = tc.name.clone();
                         let args_cl = parsed_args.clone();
-                        tokio::task::spawn_blocking(move || {
+                        let r = tokio::task::spawn_blocking(move || {
+                            tools::execute_tool_with_opts(
+                                &ws_cl,
+                                &tname_cl,
+                                &args_cl,
+                                Some(&sub_cmd_handle),
+                                tool_max_chars,
+                                smart_filter,
+                            )
+                        })
+                        .await
+                        .map_err(|e| format!("subagent tool task panicked: {e}"))?;
+                        done_flag.store(true, Ordering::Relaxed);
+                        let _ = watcher.join();
+                        child_tg.finish(
+                            r.as_ref()
+                                .map(|(s, _)| s.clone())
+                                .unwrap_or_else(|e| format!("error: {e}")),
+                            0,
+                        );
+                        r
+                    } else {
+                        let child_tg = tray_c.begin(
+                            TrayTaskKind::Tool,
+                            tc.name.clone(),
+                            sub_badge_tag.clone(),
+                            arg_hint.to_string(),
+                        );
+                        let ws_cl = ws.clone();
+                        let tname_cl = tc.name.clone();
+                        let args_cl = parsed_args.clone();
+                        let r = tokio::task::spawn_blocking(move || {
                             tools::execute_tool_with_opts(
                                 &ws_cl,
                                 &tname_cl,
@@ -564,7 +740,14 @@ pub async fn run_subagents_parallel(
                             )
                         })
                         .await
-                        .map_err(|e| format!("subagent tool task panicked: {e}"))?
+                        .map_err(|e| format!("subagent tool task panicked: {e}"))?;
+                        child_tg.finish(
+                            r.as_ref()
+                                .map(|(s, _)| s.clone())
+                                .unwrap_or_else(|e| format!("error: {e}")),
+                            0,
+                        );
+                        r
                     };
 
                     tool_calls_used += 1;
@@ -578,6 +761,7 @@ pub async fn run_subagents_parallel(
                         "name": tc.name,
                         "content": content_out
                     }));
+                    i += 1;
                 }
                 // Keep subagent internal context lean across multi-step searches
                 let _ = session::shake_messages(&mut msgs, 4);

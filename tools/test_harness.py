@@ -927,16 +927,17 @@ def test_layer6_exhaustive_cli_options_and_commands() -> str:
                 finish("stop", pt=70, gt=8)
                 return
             if "SKILL_AND_SUBAGENT_TURN" in last_user and last_role == "user":
+                # Emit MULTIPLE separate `invoke_subagent` tool_calls in the same assistant turn
+                # (matching how real LLMs invoke parallel subagents!) + `load_skill`.
                 tcs = [
                     {"index": 0, "id": "sk1", "type": "function", "function": {"name": "load_skill", "arguments": json.dumps({"name": "demo-skill"})}},
                     {"index": 1, "id": "sa1", "type": "function", "function": {
                         "name": "invoke_subagent",
-                        "arguments": json.dumps({
-                            "tasks": [
-                                {"role": "research", "prompt": "SUB_TASK_READ_TRACKED"},
-                                {"role": "reviewer", "prompt": "SUB_TASK_AUDIT", "model": "mock:beta-35b"},
-                            ]
-                        }),
+                        "arguments": json.dumps({"role": "research", "prompt": "SUB_TASK_READ_TRACKED"}),
+                    }},
+                    {"index": 2, "id": "sa2", "type": "function", "function": {
+                        "name": "invoke_subagent",
+                        "arguments": json.dumps({"role": "research", "prompt": "SUB_TASK_AUDIT", "model": "mock:beta-35b"}),
                     }},
                 ]
                 emit({"choices": [{"delta": {"tool_calls": tcs}}]})
@@ -1209,6 +1210,8 @@ def test_layer6_exhaustive_cli_options_and_commands() -> str:
         assert os.path.isfile(os.path.join(tmp_ws, ".nk", "skills", "demo-skill", "SKILL.md")), "/skill new did not scaffold SKILL.md!"
         assert os.path.isfile(os.path.join(tmp_ws, ".nk", "agents", "sql-helper.md")), "/agents new did not scaffold agent .md!"
         assert "active tasks (" in out_s and "sub:research" in out_s, "Under-input TaskTray did not render active subagents in PTY!"
+        assert "sub:research#2" in out_s, "Multiple separate invoke_subagent tool_calls did not run concurrently in multi-row TaskTray!"
+        assert "read_file · sub:research" in out_s, "Subagent child tool activity did not surface in under-input TaskTray!"
         os.remove(os.path.join(tmp_ws, "AGENTS.md"))
         os.remove(os.path.join(tmp_ws, "exported_session.html"))
         shutil.rmtree(os.path.join(tmp_ws, ".nk"), ignore_errors=True)
@@ -1266,6 +1269,20 @@ def test_layer6_exhaustive_cli_options_and_commands() -> str:
             assert wait_for(b"chunk1 ")
             os.write(mf, b"\x1b")  # Bare Esc cancels stream
             assert wait_for(b"Generation cancelled (Esc).")
+            assert wait_for(b"ready")
+            # Live mouse-drag SIGWINCH resize test while typing a draft in the input box:
+            # shrink/narrow 32x110 -> 22x60 -> 18x52 -> expand 36x120, verify clean settle (\x1b[1;32r) & intact draft!
+            os.write(mf, b"RESIZE_DRAFT_CHECK")
+            drain_ms(50)
+            fcntl.ioctl(mf, termios.TIOCSWINSZ, struct.pack("HHHH", 22, 60, 0, 0))
+            time.sleep(0.015)
+            fcntl.ioctl(mf, termios.TIOCSWINSZ, struct.pack("HHHH", 18, 52, 0, 0))
+            time.sleep(0.015)
+            fcntl.ioctl(mf, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
+            assert wait_for(b"\x1b[1;32r", timeout=2.0), "SIGWINCH resize did not settle to new 36-row DECSTBM (\x1b[1;32r)!"
+            drain_ms(60)
+            os.write(mf, b"\r")
+            assert wait_for(b"ACK:RESIZE_DRAFT_CHECK"), "Typed draft corrupted across live terminal resize!"
             os.write(mf, b"/exit\r")
         rc_hk, _ = run_pty(["-m", "mock:alpha-7b", "--mode", "ask"], script_hotkeys)
         assert rc_hk == 0, f"hotkeys test exited rc={rc_hk}"

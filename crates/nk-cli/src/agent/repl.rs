@@ -104,7 +104,74 @@ fn reload_session_cfg(
 }
 
 fn is_parallel_readonly_tool(name: &str, mcp: &McpManager) -> bool {
-    !mcp.has_tool(name) && matches!(name, "read_file" | "list_dir" | "grep_search" | "repo_map")
+    !mcp.has_tool(name)
+        && matches!(
+            name,
+            "read_file"
+                | "list_dir"
+                | "grep_search"
+                | "repo_map"
+                | "load_skill"
+                | "invoke_subagent"
+        )
+}
+
+fn format_subagent_outcomes(
+    count: usize,
+    outcomes: Vec<Result<subagents::SubagentRunOutcome, String>>,
+) -> (String, String) {
+    let mut sections = Vec::with_capacity(outcomes.len());
+    let mut total_steps = 0usize;
+    let mut total_sub_tools = 0usize;
+    let mut total_child_tok = 0usize;
+    let mut models_used = Vec::new();
+    for (idx, item) in outcomes.into_iter().enumerate() {
+        match item {
+            Ok(out) => {
+                total_steps += out.steps;
+                total_sub_tools += out.tool_calls;
+                total_child_tok += out.child_tokens_used;
+                if !models_used.contains(&out.model_label) {
+                    models_used.push(out.model_label.clone());
+                }
+                let task_preview: String = out
+                    .prompt
+                    .lines()
+                    .next()
+                    .unwrap_or(&out.prompt)
+                    .chars()
+                    .take(80)
+                    .collect();
+                sections.push(format!(
+                    "<subagent_result index=\"{}\" role=\"{}\" model=\"{}\" task={:?} steps=\"{}\" tool_calls=\"{}\">\n{}\n</subagent_result>",
+                    idx + 1,
+                    out.role,
+                    out.model_label,
+                    task_preview,
+                    out.steps,
+                    out.tool_calls,
+                    out.output
+                ));
+            }
+            Err(e) => {
+                sections.push(format!(
+                    "<subagent_error index=\"{}\">{e}</subagent_error>",
+                    idx + 1
+                ));
+            }
+        }
+    }
+    let m_badge = if models_used.is_empty() {
+        "none".to_string()
+    } else {
+        models_used.join(",")
+    };
+    (
+        format!(
+            "{count} subagent(s) [{m_badge}] · {total_steps} step(s), {total_sub_tools} tool(s), ~{total_child_tok} child tok"
+        ),
+        sections.join("\n\n"),
+    )
 }
 
 fn compose_default_system_prompt(
@@ -3245,10 +3312,17 @@ async fn run_agent_turn(
                         .map(|t| t.name.as_str())
                         .collect::<Vec<_>>()
                         .join(", ");
+                    let has_subagent_in_burst =
+                        burst.iter().any(|t| t.name == "invoke_subagent");
+                    let status_lbl = if has_subagent_in_burst {
+                        format!("running {n} parallel subagent/tool tasks...")
+                    } else {
+                        format!("parallel read ({n} tools)...")
+                    };
                     if let Ok(mut d) = active_detail.lock() {
-                        *d = format!("parallel read ({n} tools): {names_csv}");
+                        *d = format!("{status_lbl} [{names_csv}]");
                     }
-                    dock.set_status(&format!("parallel read ({n} tools)..."));
+                    dock.set_status(&status_lbl);
                     dock.render_status_line(verbose.load(Ordering::Relaxed), typeahead, true);
                     if tool_guard.is_none() {
                         tool_guard = dock.spawn_stream_hotkey_guard(
@@ -3260,40 +3334,105 @@ async fn run_agent_turn(
                         );
                     }
 
-                    let mut handles = Vec::with_capacity(n);
+                    let mut handles: Vec<
+                        tokio::task::JoinHandle<Result<(String, String), String>>,
+                    > = Vec::with_capacity(n);
                     let tray = dock.tray();
                     for tc in burst {
                         let ws_owned = workspace.to_path_buf();
                         let name_owned = tc.name.clone();
                         let parsed_args: serde_json::Value = serde_json::from_str(&tc.arguments)
                             .unwrap_or_else(|_| serde_json::json!({}));
-                        let arg_hint = parsed_args
-                            .get("path")
-                            .or_else(|| parsed_args.get("query"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(".");
-                        let tray_guard = tray.begin(
-                            TrayTaskKind::Tool,
-                            name_owned.clone(),
-                            "ro",
-                            arg_hint.to_string(),
-                        );
-                        handles.push(tokio::task::spawn_blocking(move || {
-                            let res = tools::execute_tool_with_opts(
-                                &ws_owned,
-                                &name_owned,
-                                &parsed_args,
-                                None,
-                                tool_max_chars,
-                                smart_filter,
+                        if name_owned == "invoke_subagent" {
+                            let sub_defs_cl = rt.subagent_defs.to_vec();
+                            let skills_cl = rt.skills.to_vec();
+                            let cfg_cl = rt.cfg.clone();
+                            let url_cl = rt.local_url.to_string();
+                            let prov_cl = rt.active_provider.to_string();
+                            let client_cl = client.clone();
+                            let model_cl = model.to_string();
+                            let mode_cl = mode.to_string();
+                            let auto_yes_val = *auto_yes;
+                            let tray_cl = tray.clone();
+                            let cancel_cl = Arc::clone(&tool_cancel);
+                            handles.push(tokio::spawn(async move {
+                                let specs = parse_invoke_subagent_specs(&parsed_args)?;
+                                let count = specs.len();
+                                let outcomes = subagents::run_subagents_parallel(
+                                    specs,
+                                    &sub_defs_cl,
+                                    &skills_cl,
+                                    &cfg_cl,
+                                    &url_cl,
+                                    &prov_cl,
+                                    &client_cl,
+                                    &model_cl,
+                                    &mode_cl,
+                                    auto_yes_val,
+                                    &ws_owned,
+                                    &tray_cl,
+                                    &cancel_cl,
+                                    tool_max_chars,
+                                    smart_filter,
+                                )
+                                .await;
+                                Ok(format_subagent_outcomes(count, outcomes))
+                            }));
+                        } else if name_owned == "load_skill" {
+                            let sname = parsed_args
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let tray_guard =
+                                tray.begin(TrayTaskKind::Tool, "load_skill", "skill", &sname);
+                            let skills_cl = rt.skills.to_vec();
+                            handles.push(tokio::spawn(async move {
+                                let res = tokio::task::spawn_blocking(move || {
+                                    skills::load_skill_body(&skills_cl, &sname, tool_max_chars)
+                                })
+                                .await
+                                .map_err(|e| format!("load_skill task panicked: {e}"))?;
+                                let sum = match &res {
+                                    Ok((s, _)) => s.clone(),
+                                    Err(e) => format!("error: {e}"),
+                                };
+                                tray_guard.finish(sum, 0);
+                                res
+                            }));
+                        } else {
+                            let arg_hint = parsed_args
+                                .get("path")
+                                .or_else(|| parsed_args.get("query"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(".");
+                            let tray_guard = tray.begin(
+                                TrayTaskKind::Tool,
+                                name_owned.clone(),
+                                "ro",
+                                arg_hint.to_string(),
                             );
-                            let sum = match &res {
-                                Ok((s, _)) => s.clone(),
-                                Err(e) => format!("error: {e}"),
-                            };
-                            tray_guard.finish(sum, 0);
-                            res
-                        }));
+                            handles.push(tokio::spawn(async move {
+                                let res = tokio::task::spawn_blocking(move || {
+                                    tools::execute_tool_with_opts(
+                                        &ws_owned,
+                                        &name_owned,
+                                        &parsed_args,
+                                        None,
+                                        tool_max_chars,
+                                        smart_filter,
+                                    )
+                                })
+                                .await
+                                .map_err(|e| format!("parallel tool task panicked: {e}"))?;
+                                let sum = match &res {
+                                    Ok((s, _)) => s.clone(),
+                                    Err(e) => format!("error: {e}"),
+                                };
+                                tray_guard.finish(sum, 0);
+                                res
+                            }));
+                        }
                     }
                     dock.refresh_force();
 
@@ -3564,58 +3703,7 @@ async fn run_agent_turn(
                         )
                         .await;
                         dock.refresh_force();
-                        let mut sections = Vec::with_capacity(outcomes.len());
-                        let mut total_steps = 0usize;
-                        let mut total_sub_tools = 0usize;
-                        let mut total_child_tok = 0usize;
-                        let mut models_used = Vec::new();
-                        for (idx, item) in outcomes.into_iter().enumerate() {
-                            match item {
-                                Ok(out) => {
-                                    total_steps += out.steps;
-                                    total_sub_tools += out.tool_calls;
-                                    total_child_tok += out.child_tokens_used;
-                                    if !models_used.contains(&out.model_label) {
-                                        models_used.push(out.model_label.clone());
-                                    }
-                                    let task_preview: String = out
-                                        .prompt
-                                        .lines()
-                                        .next()
-                                        .unwrap_or(&out.prompt)
-                                        .chars()
-                                        .take(80)
-                                        .collect();
-                                    sections.push(format!(
-                                        "<subagent_result index=\"{}\" role=\"{}\" model=\"{}\" task={:?} steps=\"{}\" tool_calls=\"{}\">\n{}\n</subagent_result>",
-                                        idx + 1,
-                                        out.role,
-                                        out.model_label,
-                                        task_preview,
-                                        out.steps,
-                                        out.tool_calls,
-                                        out.output
-                                    ));
-                                }
-                                Err(e) => {
-                                    sections.push(format!(
-                                        "<subagent_error index=\"{}\">{e}</subagent_error>",
-                                        idx + 1
-                                    ));
-                                }
-                            }
-                        }
-                        let m_badge = if models_used.is_empty() {
-                            "none".to_string()
-                        } else {
-                            models_used.join(",")
-                        };
-                        Ok((
-                            format!(
-                                "{count} subagent(s) [{m_badge}] · {total_steps} step(s), {total_sub_tools} tool(s), ~{total_child_tok} child tok"
-                            ),
-                            sections.join("\n\n"),
-                        ))
+                        Ok(format_subagent_outcomes(count, outcomes))
                     }
                     Err(e) => Err(e),
                 }

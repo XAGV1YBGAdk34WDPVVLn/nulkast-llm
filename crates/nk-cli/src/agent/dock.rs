@@ -19,6 +19,10 @@ use super::tools::ActiveCommandHandle;
 use super::typeahead::TypeaheadQueue;
 
 const SPINNER_FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+const COMPLETED_HOLD_TTL: Duration = Duration::from_millis(750);
+const MAX_COMPLETED_HOLDS: usize = 4;
+
+type TrayNotifyFn = Arc<dyn Fn(bool) + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayTaskKind {
@@ -35,6 +39,8 @@ pub struct TrayEntry {
     pub badge: String,
     pub activity: String,
     pub started_at: Instant,
+    /// `None` while actively running; `Some((completed_at, run_duration))` during brief `✓` visual hold.
+    pub finished: Option<(Instant, Duration)>,
 }
 
 #[derive(Debug, Clone)]
@@ -46,11 +52,24 @@ pub struct CompletedTaskRecord {
     pub tokens_used: usize,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct TaskTrayInner {
     next_id: u64,
     active: Vec<TrayEntry>,
+    holds: VecDeque<TrayEntry>,
     recent: VecDeque<CompletedTaskRecord>,
+    notify: Option<TrayNotifyFn>,
+}
+
+impl std::fmt::Debug for TaskTrayInner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TaskTrayInner")
+            .field("next_id", &self.next_id)
+            .field("active_len", &self.active.len())
+            .field("holds_len", &self.holds.len())
+            .field("recent_len", &self.recent.len())
+            .finish()
+    }
 }
 
 /// Thread-safe registry of live background processes, tools, and subagents rendered
@@ -65,6 +84,20 @@ impl TaskTray {
         Self::default()
     }
 
+    pub(crate) fn set_notify(&self, cb: TrayNotifyFn) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.notify = Some(cb);
+        }
+    }
+
+    fn prune_expired_holds(holds: &mut VecDeque<TrayEntry>) {
+        let now = Instant::now();
+        holds.retain(|e| {
+            e.finished
+                .is_some_and(|(done_at, _)| now.saturating_duration_since(done_at) < COMPLETED_HOLD_TTL)
+        });
+    }
+
     pub fn begin(
         &self,
         kind: TrayTaskKind,
@@ -73,17 +106,43 @@ impl TaskTray {
         activity: impl Into<String>,
     ) -> TrayTaskGuard {
         let mut id = 0u64;
+        let mut cb: Option<TrayNotifyFn> = None;
+        let mut final_label: String = label.into();
         if let Ok(mut g) = self.inner.lock() {
+            Self::prune_expired_holds(&mut g.holds);
             g.next_id = g.next_id.wrapping_add(1).max(1);
             id = g.next_id;
+            // Auto-disambiguate concurrent subagents of the same role (e.g. `sub:research`, `sub:research#2`)
+            if kind == TrayTaskKind::Subagent && !final_label.contains('#') {
+                let base = final_label.clone();
+                let existing_same = g
+                    .active
+                    .iter()
+                    .filter(|e| {
+                        e.kind == TrayTaskKind::Subagent
+                            && (e.label == base
+                                || e.label
+                                    .strip_prefix(&base)
+                                    .is_some_and(|rest| rest.starts_with('#')))
+                    })
+                    .count();
+                if existing_same > 0 {
+                    final_label = format!("{base}#{}", existing_same + 1);
+                }
+            }
             g.active.push(TrayEntry {
                 id,
                 kind,
-                label: label.into(),
+                label: final_label,
                 badge: badge.into(),
                 activity: activity.into(),
                 started_at: Instant::now(),
+                finished: None,
             });
+            cb = g.notify.clone();
+        }
+        if let Some(notify) = cb {
+            notify(true);
         }
         TrayTaskGuard {
             tray: self.clone(),
@@ -93,40 +152,78 @@ impl TaskTray {
     }
 
     pub fn update_activity(&self, id: u64, activity: impl Into<String>) {
+        let mut cb: Option<TrayNotifyFn> = None;
         if let Ok(mut g) = self.inner.lock()
             && let Some(e) = g.active.iter_mut().find(|x| x.id == id)
         {
             e.activity = activity.into();
+            cb = g.notify.clone();
+        }
+        if let Some(notify) = cb {
+            notify(false);
         }
     }
 
     pub fn update_badge(&self, id: u64, badge: impl Into<String>) {
+        let mut cb: Option<TrayNotifyFn> = None;
         if let Ok(mut g) = self.inner.lock()
             && let Some(e) = g.active.iter_mut().find(|x| x.id == id)
         {
             e.badge = badge.into();
+            cb = g.notify.clone();
+        }
+        if let Some(notify) = cb {
+            notify(false);
         }
     }
 
     fn complete(&self, id: u64, summary: Option<String>, tokens_used: usize) {
+        let mut cb: Option<TrayNotifyFn> = None;
         if let Ok(mut g) = self.inner.lock()
             && let Some(pos) = g.active.iter().position(|x| x.id == id)
         {
-            let entry = g.active.remove(pos);
-            let sum = summary.unwrap_or(entry.activity);
-            if g.recent.len() >= 24 {
+            let mut entry = g.active.remove(pos);
+            let elapsed = entry.started_at.elapsed();
+            let sum = summary.unwrap_or_else(|| entry.activity.clone());
+            if g.recent.len() >= 32 {
                 g.recent.pop_front();
             }
             g.recent.push_back(CompletedTaskRecord {
-                label: entry.label,
-                badge: entry.badge,
-                summary: sum,
-                duration_ms: entry.started_at.elapsed().as_millis() as u64,
+                label: entry.label.clone(),
+                badge: entry.badge.clone(),
+                summary: sum.clone(),
+                duration_ms: elapsed.as_millis() as u64,
                 tokens_used,
             });
+            Self::prune_expired_holds(&mut g.holds);
+            entry.activity = sum;
+            entry.finished = Some((Instant::now(), elapsed));
+            while g.holds.len() >= MAX_COMPLETED_HOLDS {
+                g.holds.pop_front();
+            }
+            g.holds.push_back(entry);
+            cb = g.notify.clone();
+        }
+        if let Some(notify) = cb {
+            notify(true);
         }
     }
 
+    /// Clear completed `✓` hold rows immediately when returning to the idle `Ready` prompt.
+    pub fn clear_finished(&self) {
+        let mut cb: Option<TrayNotifyFn> = None;
+        if let Ok(mut g) = self.inner.lock()
+            && !g.holds.is_empty()
+        {
+            g.holds.clear();
+            cb = g.notify.clone();
+        }
+        if let Some(notify) = cb {
+            notify(true);
+        }
+    }
+
+    /// Strictly active (currently running) entries.
     pub fn active_entries(&self) -> Vec<TrayEntry> {
         self.inner
             .lock()
@@ -134,8 +231,41 @@ impl TaskTray {
             .unwrap_or_default()
     }
 
+    /// Visible under-input tray entries: running Subagents & Commands first, then running Tools,
+    /// then up to 4 brief `<750ms` `✓` completed tool rows so fast tooling is clearly visible during turns!
+    pub fn visible_entries(&self) -> Vec<TrayEntry> {
+        let Ok(mut g) = self.inner.lock() else {
+            return Vec::new();
+        };
+        Self::prune_expired_holds(&mut g.holds);
+        let mut out = Vec::with_capacity(g.active.len() + g.holds.len());
+        for e in &g.active {
+            if matches!(e.kind, TrayTaskKind::Subagent | TrayTaskKind::Command) {
+                out.push(e.clone());
+            }
+        }
+        for e in &g.active {
+            if e.kind == TrayTaskKind::Tool {
+                out.push(e.clone());
+            }
+        }
+        for h in &g.holds {
+            out.push(h.clone());
+        }
+        out
+    }
+
+    #[cfg(test)]
     pub fn active_count(&self) -> usize {
         self.inner.lock().map(|g| g.active.len()).unwrap_or(0)
+    }
+
+    pub fn has_visible(&self) -> bool {
+        let Ok(mut g) = self.inner.lock() else {
+            return false;
+        };
+        Self::prune_expired_holds(&mut g.holds);
+        !g.active.is_empty() || !g.holds.is_empty()
     }
 
     pub fn recent_completed(&self) -> Vec<CompletedTaskRecord> {
@@ -224,6 +354,7 @@ mod tty_ffi {
     }
     const TCSANOW: i32 = 0;
     const TIOCGWINSZ: u64 = 0x5413;
+    const SIGWINCH: i32 = 28;
     const ICANON: u32 = 0x0002;
     const ECHO: u32 = 0x0008;
     const ISIG: u32 = 0x0001;
@@ -232,6 +363,14 @@ mod tty_ffi {
     const VMIN: usize = 6;
     const VTIME: usize = 5;
 
+    static SIGWINCH_PENDING: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    static SIGWINCH_ONCE: std::sync::Once = std::sync::Once::new();
+
+    extern "C" fn on_sigwinch(_sig: i32) {
+        SIGWINCH_PENDING.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     unsafe extern "C" {
         fn isatty(fd: i32) -> i32;
         fn tcgetattr(fd: i32, termios: *mut Termios) -> i32;
@@ -239,6 +378,20 @@ mod tty_ffi {
         fn ioctl(fd: i32, request: u64, ...) -> i32;
         fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
         fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
+        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+
+    pub fn install_sigwinch_handler() {
+        SIGWINCH_ONCE.call_once(|| {
+            // SAFETY: `on_sigwinch` only performs an async-signal-safe atomic store on `SIGWINCH_PENDING`.
+            unsafe {
+                let _ = signal(SIGWINCH, on_sigwinch);
+            }
+        });
+    }
+
+    pub fn take_sigwinch() -> bool {
+        SIGWINCH_PENDING.swap(false, std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn is_tty() -> bool {
@@ -695,6 +848,13 @@ struct DockState {
     last_status: String,
     last_layout: (usize, usize, usize, usize),
     last_render: Instant,
+    /// Saved pre-resize `transcript_bottom_row` while a live mouse-drag resize is in flight.
+    resize_origin_tb: Option<usize>,
+    /// Debounce deadline (`~45ms`) during live mouse-drag resizing: dock is erased/hidden while
+    /// dragging so terminal text reflows cleanly without smearing borders, then snaps back cleanly!
+    resize_settle_at: Option<Instant>,
+    /// Signals `read_prompt_docked` to immediately re-wrap and re-park the typing cursor after resize.
+    input_needs_redraw: bool,
 }
 
 impl DockState {
@@ -706,6 +866,7 @@ impl DockState {
         self.last_status.clear();
         self.last_layout = (0, 0, 0, 0);
     }
+
     fn max_input_rows(&self) -> usize {
         self.rows
             .saturating_sub(6 + self.tray_rows)
@@ -714,12 +875,14 @@ impl DockState {
     }
 
     fn max_tray_rows(&self) -> usize {
-        if self.rows >= 18 {
-            4
-        } else if self.rows >= 13 {
+        if self.rows < 12 {
+            0
+        } else if self.rows < 16 {
             2
         } else {
-            0
+            // Push the input box upward dynamically as processes, tools, and subagents are added
+            // (up to 12 live rows!), always keeping >=8 rows above for scrolling transcript + input box.
+            self.rows.saturating_sub(11).clamp(4, 12)
         }
     }
 
@@ -751,8 +914,84 @@ impl DockState {
         self.rows.max(5)
     }
 
+    /// Immediately wipe the old dock (including any soft-wrapped continuation rows when narrowing!)
+    /// and temporarily reset DECSTBM `\x1b[r` while the user is actively dragging the window border.
+    fn begin_resize_wipe(&mut self, new_cols: usize, new_rows: usize) -> Option<String> {
+        if new_rows < 10 || new_cols < 24 || (new_cols == self.cols && new_rows == self.rows) {
+            return None;
+        }
+        let first_drag_frame = self.resize_origin_tb.is_none();
+        let old_cols = self.cols;
+        let old_div = self.divider_row();
+        let old_dock = self.dock_rows();
+        if first_drag_frame {
+            self.resize_origin_tb = Some(self.transcript_bottom_row());
+        }
+        self.cols = new_cols;
+        self.rows = new_rows;
+        self.tray_rows = self.tray_rows.min(self.max_tray_rows());
+        self.input_rows = self.input_rows.clamp(1, self.max_input_rows());
+        self.invalidate_frame();
+        self.resize_settle_at = Some(Instant::now() + Duration::from_millis(45));
+
+        if !first_drag_frame {
+            return None;
+        }
+        let wrap_mult = old_cols.saturating_sub(1).div_ceil(new_cols.max(1)).max(1);
+        let reflowed_span = (old_dock * wrap_mult).min(new_rows.saturating_sub(1));
+        let reflow_top = new_rows.saturating_sub(reflowed_span) + 1;
+        let wipe_start = old_div.min(reflow_top).max(2).min(new_rows);
+        let safe_r = wipe_start.saturating_sub(1).max(1);
+
+        let mut seq = String::with_capacity(160);
+        seq.push_str("\x1b[?7l\x1b[r");
+        for r in wipe_start..=new_rows {
+            seq.push_str(&format!("\x1b[{r};1H\x1b[2K"));
+        }
+        seq.push_str(&format!("\x1b[{safe_r};1H\x1b[?7h"));
+        Some(seq)
+    }
+
+    fn is_resize_settling(&self) -> bool {
+        self.resize_settle_at.is_some_and(|t| Instant::now() < t)
+    }
+
+    /// Commit the settled `(cols, rows)` DECSTBM region and prepare a crisp full-dock repaint.
+    fn settle_resize_prefix(&mut self, desired_tray: usize, force_now: bool) -> Option<String> {
+        let settle_at = self.resize_settle_at?;
+        if !force_now && Instant::now() < settle_at {
+            return None;
+        }
+        self.resize_settle_at = None;
+        let origin_tb = self
+            .resize_origin_tb
+            .take()
+            .unwrap_or_else(|| self.transcript_bottom_row());
+        self.tray_rows = desired_tray.min(self.max_tray_rows());
+        self.input_rows = self.input_rows.clamp(1, self.max_input_rows());
+        self.invalidate_frame();
+        self.input_needs_redraw = true;
+
+        let new_tb = self.transcript_bottom_row();
+        let new_div = self.divider_row();
+        let nr = self.rows;
+        let mut seq = String::with_capacity(192);
+        seq.push_str("\x1b[?7l\x1b[r");
+        if new_tb < origin_tb {
+            // Terminal shrank vertically: scroll `overlap` lines up so the new dock never covers transcript text!
+            let overlap = (origin_tb - new_tb).min(self.dock_rows());
+            seq.push_str(&format!("\x1b[{nr};1H{}", "\n".repeat(overlap)));
+        }
+        for r in new_div..=nr {
+            seq.push_str(&format!("\x1b[{r};1H\x1b[2K"));
+        }
+        let safe_tx_r = origin_tb.min(new_tb).max(1);
+        seq.push_str(&format!("\x1b[1;{new_tb}r\x1b[{safe_tx_r};1H\x1b[?7h"));
+        Some(seq)
+    }
+
     /// Resize the DECSTBM scroll region smoothly when live processes/subagents enter or leave the under-input tray.
-    /// Returns optional ANSI sequence to write BEFORE drawing the dock rows.
+    /// Pushes the input box upward as tasks are added and pulls it back down when tasks finish!
     fn sync_tray_rows_seq(&mut self, desired_active: usize) -> Option<String> {
         let target = desired_active.min(self.max_tray_rows());
         if target == self.tray_rows || self.reading_input {
@@ -762,25 +1001,27 @@ impl DockState {
         let old_tb = self.transcript_bottom_row();
         let old_div = self.divider_row();
         self.tray_rows = target;
+        self.input_rows = self.input_rows.clamp(1, self.max_input_rows());
         self.invalidate_frame();
         let new_tb = self.transcript_bottom_row();
         let new_div = self.divider_row();
         let st_r = self.status_row();
-        let mut seq = String::with_capacity(128);
+        let mut seq = String::with_capacity(160);
+        seq.push_str("\x1b[?7l");
         if target > old_tray {
-            let delta = target - old_tray;
-            // Scroll existing transcript upward by `delta` lines so expanding tray never hides streamed lines!
+            let delta = old_tb.saturating_sub(new_tb).max(1);
+            // Scroll existing transcript upward by `delta` lines so pushing the input box up never hides streamed lines!
             seq.push_str(&format!("\x1b[{old_tb};1H{}", "\n".repeat(delta)));
             seq.push_str(&format!("\x1b[1;{new_tb}r"));
             for r in new_div..st_r {
                 seq.push_str(&format!("\x1b[{r};1H\x1b[2K"));
             }
-            seq.push_str(&format!("\x1b[{new_tb};1H"));
+            seq.push_str(&format!("\x1b[{new_tb};1H\x1b[?7h"));
         } else {
             for r in old_div..st_r {
                 seq.push_str(&format!("\x1b[{r};1H\x1b[2K"));
             }
-            seq.push_str(&format!("\x1b[1;{new_tb}r\x1b[{old_tb};1H"));
+            seq.push_str(&format!("\x1b[1;{new_tb}r\x1b[{old_tb};1H\x1b[?7h"));
         }
         Some(seq)
     }
@@ -799,19 +1040,34 @@ impl DockState {
         };
 
         for (idx, e) in entries.iter().take(show_n).enumerate() {
-            let spin = SPINNER_FRAMES[(self.spinner_idx + idx * 3) % SPINNER_FRAMES.len()];
-            let elapsed = e.started_at.elapsed().as_secs_f64();
-            let (icon_col, badge_col) = match e.kind {
-                TrayTaskKind::Command => (MAGENTA, YELLOW),
-                TrayTaskKind::Tool => (CYAN, GRAY),
-                TrayTaskKind::Subagent => (GREEN, MAGENTA),
-            };
             let tag = if e.badge.is_empty() {
                 format!("[{}]", e.label)
             } else {
                 format!("[{} · {}]", e.label, e.badge)
             };
-            let timer = format!("{elapsed:>4.1}s");
+            let (icon_str, badge_col, act_col, timer) = if let Some((_, dur)) = e.finished {
+                let ms = dur.as_millis();
+                let t_str = if ms >= 1000 {
+                    format!("{:>4.1}s", dur.as_secs_f64())
+                } else {
+                    format!("{:>3}ms", ms)
+                };
+                (format!("{GREEN}✓{RESET}"), GRAY, GRAY, t_str)
+            } else {
+                let spin = SPINNER_FRAMES[(self.spinner_idx + idx * 3) % SPINNER_FRAMES.len()];
+                let elapsed = e.started_at.elapsed().as_secs_f64();
+                let (ic, bc) = match e.kind {
+                    TrayTaskKind::Command => (MAGENTA, YELLOW),
+                    TrayTaskKind::Tool => (CYAN, CYAN),
+                    TrayTaskKind::Subagent => (GREEN, MAGENTA),
+                };
+                (
+                    format!("{ic}{spin}{RESET}"),
+                    bc,
+                    WHITE,
+                    format!("{elapsed:>4.1}s"),
+                )
+            };
             // Reserve columns for `  ⠋ <tag>  <activity>  <timer>`
             let fixed_cols = 4 + tag.chars().count() + 2 + timer.chars().count() + 2;
             let act_avail = max_c.saturating_sub(fixed_cols).max(8);
@@ -819,7 +1075,7 @@ impl DockState {
             let fitted_act = fit_plain(&clean_act, act_avail);
             let pad = act_avail.saturating_sub(fitted_act.chars().count());
             rows_out.push(format!(
-                "  {icon_col}{spin}{RESET} {BOLD}{badge_col}{tag}{RESET}  {WHITE}{fitted_act}{RESET}{}  {GRAY}{timer}{RESET}",
+                "  {icon_str} {BOLD}{badge_col}{tag}{RESET}  {act_col}{fitted_act}{RESET}{}  {GRAY}{timer}{RESET}",
                 " ".repeat(pad)
             ));
         }
@@ -1038,7 +1294,13 @@ impl DockState {
         } else {
             tray_entries.len().min(self.max_tray_rows())
         };
-        let resize_prefix = self.sync_tray_rows_seq(desired_tray);
+        let settle_prefix = self.settle_resize_prefix(desired_tray, false);
+        let tray_prefix = if settle_prefix.is_some() {
+            None
+        } else {
+            self.sync_tray_rows_seq(desired_tray)
+        };
+        let resize_prefix = settle_prefix.or(tray_prefix);
 
         let div_r = self.divider_row();
         let inp_r = self.input_top_row();
@@ -1048,7 +1310,7 @@ impl DockState {
         let cur_layout = (div_r, inp_r, bot_r, st_r);
         let layout_changed = cur_layout != self.last_layout;
 
-        let mut body = String::with_capacity(384);
+        let mut body = String::with_capacity(512);
         if layout_changed || top_border != self.last_top {
             body.push_str(&format!("\x1b[{div_r};1H\x1b[2K{top_border}"));
             self.last_top = top_border;
@@ -1058,7 +1320,15 @@ impl DockState {
             self.last_inp = inp_row_content;
         }
         let bot_border_line = if self.tray_rows > 0 {
-            let label = format!(" active tasks ({}) ", tray_entries.len());
+            let running_cnt = tray_entries.iter().filter(|e| e.finished.is_none()).count();
+            let done_cnt = tray_entries.len().saturating_sub(running_cnt);
+            let label = if running_cnt > 0 && done_cnt > 0 {
+                format!(" active tasks ({running_cnt}) · {done_cnt} done ")
+            } else if running_cnt > 0 {
+                format!(" active tasks ({running_cnt}) ")
+            } else {
+                format!(" recent tools ({done_cnt}) ")
+            };
             let rem = rule_len.saturating_sub(label.chars().count() + 2);
             format!(
                 "{BORDER_GRAY}──{CYAN}{label}{BORDER_GRAY}{}{RESET}",
@@ -1091,10 +1361,12 @@ impl DockState {
             self.last_status = status_bar;
         }
         self.last_layout = cur_layout;
+        // Disable auto-wrap (`DECAWM` `\x1b[?7l`) while painting dock lines so borders/status bars can
+        // NEVER wrap or scroll the viewport even during an active terminal resize, then re-enable `\x1b[?7h`!
         match resize_prefix {
-            Some(pref) => Some(format!("{pref}\x1b7{body}\x1b8")),
+            Some(pref) => Some(format!("{pref}\x1b7\x1b[?7l{body}\x1b[?7h\x1b8")),
             None if body.is_empty() => None,
-            None => Some(format!("\x1b7{body}\x1b8")),
+            None => Some(format!("\x1b7\x1b[?7l{body}\x1b[?7h\x1b8")),
         }
     }
 }
@@ -1164,6 +1436,9 @@ impl DockTerminal {
                 last_status: String::new(),
                 last_layout: (0, 0, 0, 0),
                 last_render: now - Duration::from_secs(1),
+                resize_origin_tb: None,
+                resize_settle_at: None,
+                input_needs_redraw: false,
             })),
             tray: TaskTray::new(),
             typeahead: TypeaheadQueue::new(),
@@ -1198,7 +1473,7 @@ impl DockTerminal {
     }
 
     /// Activate the pinned DECSTBM bottom dock (top border + input box + bottom border + status bar)
-    /// and spawn the 140ms spinner/resize background thread. Call once at interactive REPL startup.
+    /// and spawn the responsive spinner/SIGWINCH background thread. Call once at interactive REPL startup.
     pub fn start(&mut self, typeahead: TypeaheadQueue, verbose: Arc<AtomicBool>) {
         self.typeahead = typeahead;
         self.verbose = verbose;
@@ -1206,11 +1481,13 @@ impl DockTerminal {
             return;
         }
         #[cfg(unix)]
+        tty_ffi::install_sigwinch_handler();
+        #[cfg(unix)]
         let (cols, rows) = tty_ffi::terminal_size();
         #[cfg(not(unix))]
         let (cols, rows) = (100usize, 30usize);
 
-        if rows < 10 || cols < 28 {
+        if rows < 10 || cols < 24 {
             return;
         }
         if let Ok(mut st) = self.state.lock() {
@@ -1226,6 +1503,20 @@ impl DockTerminal {
         }
         self.active.store(true, Ordering::Relaxed);
         self.stop_tick.store(false, Ordering::Relaxed);
+
+        // Wire instant TaskTray redraw notifications so starting/updating/finishing any process,
+        // tool, or subagent pushes the input bar up immediately (0ms latency)!
+        {
+            let active_cb = Arc::clone(&self.active);
+            let state_cb = Arc::clone(&self.state);
+            let tray_cb = self.tray.clone();
+            let ta_cb = self.typeahead.clone();
+            let v_cb = Arc::clone(&self.verbose);
+            self.tray.set_notify(Arc::new(move |force_layout| {
+                Self::refresh_shared(&active_cb, &state_cb, &tray_cb, &ta_cb, &v_cb, force_layout);
+            }));
+        }
+
         self.refresh_force();
 
         let active_bg = Arc::clone(&self.active);
@@ -1237,43 +1528,66 @@ impl DockTerminal {
         self.tick_thread = Some(thread::spawn(move || {
             let mut ticks = 0u32;
             while !stop_bg.load(Ordering::Relaxed) {
-                let has_tray = tray_bg.active_count() > 0;
-                let is_busy_now = has_tray
-                    || state_bg
-                        .lock()
-                        .map(|s| s.busy || s.tray_rows > 0)
-                        .unwrap_or(false);
-                // Sleep 500ms while idle (near-zero CPU while reading/typing), 180ms while busy for smooth spinner.
-                thread::sleep(Duration::from_millis(if is_busy_now { 180 } else { 500 }));
+                let has_tray = tray_bg.has_visible();
+                let (is_busy_now, is_resizing) = state_bg
+                    .lock()
+                    .map(|s| {
+                        (
+                            has_tray || s.busy || s.tray_rows > 0,
+                            s.resize_settle_at.is_some(),
+                        )
+                    })
+                    .unwrap_or((has_tray, false));
+                let sleep_ms = if is_resizing {
+                    20
+                } else if is_busy_now {
+                    90
+                } else {
+                    120
+                };
+                thread::sleep(Duration::from_millis(sleep_ms));
                 if stop_bg.load(Ordering::Relaxed) || !active_bg.load(Ordering::Relaxed) {
                     break;
                 }
                 ticks = ticks.wrapping_add(1);
-                let mut resized = false;
-                let mut need_refresh = false;
+                #[cfg(unix)]
+                let winch = tty_ffi::take_sigwinch();
+                #[cfg(not(unix))]
+                let winch = false;
+                #[cfg(unix)]
+                let live_sz = Some(tty_ffi::terminal_size());
+                #[cfg(not(unix))]
+                let live_sz: Option<(usize, usize)> = None;
+
+                let mut need_refresh = winch || is_resizing;
+                let mut force_refresh = winch;
                 if let Ok(mut st) = state_bg.lock() {
-                    #[cfg(unix)]
-                    if !is_busy_now || ticks.is_multiple_of(4) {
-                        let (nc, nr) = tty_ffi::terminal_size();
-                        if nr >= 10 && nc >= 28 && (nr != st.rows || nc != st.cols) {
-                            st.rows = nr;
-                            st.cols = nc;
-                            st.input_rows = st.input_rows.min(st.max_input_rows()).max(1);
-                            st.invalidate_frame();
-                            let tb = st.transcript_bottom_row();
-                            let mut out = io::stdout().lock();
-                            let _ = write!(out, "\x1b[1;{tb}r\x1b[{tb};1H");
-                            let _ = out.flush();
-                            resized = true;
-                        }
+                    if let Some((nc, nr)) = live_sz
+                        && nr >= 10
+                        && nc >= 24
+                        && (nc != st.cols || nr != st.rows)
+                    {
+                        need_refresh = true;
+                        force_refresh = true;
                     }
-                    if st.busy || tray_bg.active_count() > 0 || st.tray_rows > 0 {
+                    if (st.busy || has_tray || st.tray_rows > 0) && ticks.is_multiple_of(2) {
                         st.spinner_idx = st.spinner_idx.wrapping_add(1);
                         need_refresh = true;
                     }
+                    if tray_bg.visible_entries().len().min(st.max_tray_rows()) != st.tray_rows {
+                        need_refresh = true;
+                        force_refresh = true;
+                    }
                 }
-                if resized || need_refresh {
-                    Self::refresh_shared(&active_bg, &state_bg, &tray_bg, &ta_bg, &v_bg, resized);
+                if need_refresh {
+                    Self::refresh_shared(
+                        &active_bg,
+                        &state_bg,
+                        &tray_bg,
+                        &ta_bg,
+                        &v_bg,
+                        force_refresh,
+                    );
                 }
             }
         }));
@@ -1316,16 +1630,41 @@ impl DockTerminal {
             return;
         }
         let v_now = verbose.load(Ordering::Relaxed);
-        let entries = tray.active_entries();
+        let entries = tray.visible_entries();
         let frame_opt = {
             let Ok(mut st) = state.lock() else {
                 return;
             };
+            // Always query live terminal geometry (`0.3µs` ioctl) BEFORE drawing so we NEVER emit
+            // stale-width dock lines that wrap and scroll garbage into the transcript on resize!
+            #[cfg(unix)]
+            {
+                let _ = tty_ffi::take_sigwinch();
+                let (nc, nr) = tty_ffi::terminal_size();
+                if nr >= 10 && nc >= 24 && (nc != st.cols || nr != st.rows) {
+                    let wipe = st.begin_resize_wipe(nc, nr);
+                    if wipe.is_some() {
+                        st.last_render = Instant::now();
+                    }
+                    drop(st);
+                    if let Some(seq) = wipe {
+                        let mut out = io::stdout().lock();
+                        let _ = out.write_all(seq.as_bytes());
+                        let _ = out.flush();
+                    }
+                    return;
+                }
+            }
+            if st.is_resize_settling() {
+                return;
+            }
             let now = Instant::now();
+            let settling_done = st.resize_settle_at.is_some();
             let layout_mismatch = entries.len().min(st.max_tray_rows()) != st.tray_rows;
             if !force
+                && !settling_done
                 && !layout_mismatch
-                && now.duration_since(st.last_render) < Duration::from_millis(120)
+                && now.duration_since(st.last_render) < Duration::from_millis(60)
             {
                 return;
             }
@@ -1411,6 +1750,7 @@ impl DockTerminal {
     }
 
     pub fn set_idle(&mut self) {
+        self.tray.clear_finished();
         let mut was_busy = false;
         if let Ok(mut st) = self.state.lock() {
             was_busy = st.busy || st.awaiting_approval.is_some();
@@ -1540,17 +1880,20 @@ impl DockTerminal {
         if !self.active.load(Ordering::Relaxed) {
             return;
         }
+        self.tray.clear_finished();
+        self.refresh_force();
         if let Ok(mut st) = self.state.lock() {
             st.reading_input = true;
+            st.input_needs_redraw = false;
             st.invalidate_frame();
         }
         self.refresh_force();
         if let Ok(st) = self.state.lock() {
-            let mut seq = String::new();
+            let mut seq = String::from("\x1b[?7l");
             for r in st.input_top_row()..st.bottom_border_row() {
                 seq.push_str(&format!("\x1b[{r};1H\x1b[2K"));
             }
-            seq.push_str(&format!("\x1b[{};1H", st.input_top_row()));
+            seq.push_str(&format!("\x1b[?7h\x1b[{};1H", st.input_top_row()));
             let mut out = io::stdout().lock();
             let _ = out.write_all(seq.as_bytes());
             let _ = out.flush();
@@ -1561,10 +1904,15 @@ impl DockTerminal {
         if !self.active.load(Ordering::Relaxed) {
             return;
         }
+        let entries = self.tray.visible_entries();
         if let Ok(mut st) = self.state.lock() {
             st.reading_input = false;
-            st.invalidate_frame();
+            st.input_needs_redraw = false;
             let mut seq = String::new();
+            if let Some(settle_seq) = st.settle_resize_prefix(entries.len(), true) {
+                seq.push_str(&settle_seq);
+            }
+            st.invalidate_frame();
             for r in st.divider_row()..st.bottom_border_row() {
                 seq.push_str(&format!("\x1b[{r};1H\x1b[2K"));
             }
@@ -1703,9 +2051,13 @@ impl DockTerminal {
             *scroll_top = (*scroll_top).min(max_scroll);
 
             if let Ok(st) = this.state.lock() {
+                if st.resize_settle_at.is_some() {
+                    return;
+                }
                 let top_r = st.input_top_row();
                 let bot_r = st.bottom_border_row();
-                let mut seq = String::with_capacity(vis_rows * 96);
+                let mut seq = String::with_capacity(vis_rows * 96 + 16);
+                seq.push_str("\x1b[?7l");
                 for slot in 0..vis_rows {
                     let term_r = top_r + slot;
                     if term_r >= bot_r {
@@ -1722,7 +2074,7 @@ impl DockTerminal {
                 let park_r =
                     (top_r + cur_row.saturating_sub(*scroll_top)).min(bot_r.saturating_sub(1));
                 let park_c = (cur_col + 1).min(cols);
-                seq.push_str(&format!("\x1b[{park_r};{park_c}H"));
+                seq.push_str(&format!("\x1b[?7h\x1b[{park_r};{park_c}H"));
                 if seq != *last_seq {
                     let mut out = io::stdout().lock();
                     let _ = out.write_all(seq.as_bytes());
@@ -1735,9 +2087,42 @@ impl DockTerminal {
         render_box(self, &buf, cursor, &mut scroll_top, &mut last_box_seq);
 
         let result: Option<String> = loop {
-            let first_b = match tty_ffi::read_byte_poll(50) {
+            let first_b = match tty_ffi::read_byte_poll(30) {
                 tty_ffi::ReadByte::Byte(b) => b,
-                tty_ffi::ReadByte::Timeout => continue,
+                tty_ffi::ReadByte::Timeout => {
+                    // Check BOTH `SIGWINCH` AND live `TIOCGWINSZ` (`0.3µs` ioctl) on 30ms idle ticks
+                    // so terminal resizes snap cleanly even in WSL/Docker/setsid PTYs where SIGWINCH isn't routed!
+                    let (nc, nr) = tty_ffi::terminal_size();
+                    let (need_dock_sync, mut redraw_inp) = self
+                        .state
+                        .lock()
+                        .map(|mut s| {
+                            let sz_diff =
+                                nr >= 10 && nc >= 24 && (nc != s.cols || nr != s.rows);
+                            let settling = s.resize_settle_at.is_some();
+                            let inp = s.input_needs_redraw;
+                            if inp && !settling && !sz_diff {
+                                s.input_needs_redraw = false;
+                            }
+                            (sz_diff || settling, inp && !settling && !sz_diff)
+                        })
+                        .unwrap_or((false, false));
+                    if tty_ffi::take_sigwinch() || need_dock_sync {
+                        self.refresh_force();
+                        if let Ok(mut s) = self.state.lock()
+                            && s.input_needs_redraw
+                            && s.resize_settle_at.is_none()
+                        {
+                            s.input_needs_redraw = false;
+                            redraw_inp = true;
+                        }
+                    }
+                    if redraw_inp {
+                        last_box_seq.clear();
+                        render_box(self, &buf, cursor, &mut scroll_top, &mut last_box_seq);
+                    }
+                    continue;
+                }
                 tty_ffi::ReadByte::Eof => break None,
             };
             // Drain all immediately buffered stdin bytes (e.g. fast typing or multi-KB paste)
@@ -2193,6 +2578,26 @@ impl DockTerminal {
                                     touched = true;
                                 }
                             }
+                            0x0C => {
+                                // Ctrl-L while streaming or running tools: clean redraw of active dock & tray
+                                if let Ok(mut st) = state_bg.lock() {
+                                    let (nc, nr) = tty_ffi::terminal_size();
+                                    st.cols = nc;
+                                    st.rows = nr;
+                                    st.invalidate_frame();
+                                    let tb = st.transcript_bottom_row();
+                                    let div = st.divider_row();
+                                    let mut seq = format!("\x1b[?7l\x1b[1;{tb}r");
+                                    for r in div..=nr {
+                                        seq.push_str(&format!("\x1b[{r};1H\x1b[2K"));
+                                    }
+                                    seq.push_str(&format!("\x1b[{tb};1H\x1b[?7h"));
+                                    let mut out = io::stdout().lock();
+                                    let _ = out.write_all(seq.as_bytes());
+                                    let _ = out.flush();
+                                }
+                                touched = true;
+                            }
                             0x0F => {
                                 let next = !verbose.load(Ordering::Relaxed);
                                 verbose.store(next, Ordering::Relaxed);
@@ -2302,6 +2707,9 @@ mod tests {
             last_status: String::new(),
             last_layout: (0, 0, 0, 0),
             last_render: Instant::now(),
+            resize_origin_tb: None,
+            resize_settle_at: None,
+            input_needs_redraw: false,
         };
         let (inp, has_draft) = st.format_input_line(&ta);
         assert!(has_draft);
@@ -2337,7 +2745,8 @@ mod tests {
             "unchanged borders/input must not redraw on spinner tick"
         );
 
-        // Live Activity Tray expansion under the input bar (2 concurrent tasks -> rows 28 & 29 under input row 26!)
+        // Live Activity Tray expansion under the input bar:
+        // Adding 6 concurrent subagents & processes pushes the input line UP by 6 rows (from row 28 -> row 22)!
         let tray = TaskTray::new();
         let g1 = tray.begin(
             TrayTaskKind::Command,
@@ -2351,24 +2760,65 @@ mod tests {
             "local/qwen3.5-9b",
             "grep_search(ScratchArena) · step 2",
         );
+        let g3 = tray.begin(
+            TrayTaskKind::Subagent,
+            "sub:research",
+            "local/qwen3.5-9b",
+            "read_file(dock.rs) · step 1",
+        );
+        let g4 = tray.begin(
+            TrayTaskKind::Subagent,
+            "sub:reviewer",
+            "gemini/gemini-2.5-flash",
+            "auditing resize handling",
+        );
+        let g5 = tray.begin(TrayTaskKind::Tool, "read_file", "ro", "Cargo.toml");
+        let g6 = tray.begin(TrayTaskKind::Tool, "grep_search", "ro", "SIGWINCH");
+
         let expanded = st
-            .build_dock_diff(false, &ta, &tray.active_entries())
-            .expect("expanded tray draw");
-        assert_eq!(st.tray_rows, 2);
-        assert!(expanded.contains("active tasks (2)"));
+            .build_dock_diff(false, &ta, &tray.visible_entries())
+            .expect("expanded 6-row tray draw");
+        assert_eq!(st.tray_rows, 6);
+        assert_eq!(st.input_top_row(), 22, "input line must push upward by 6 rows!");
+        assert!(expanded.contains("active tasks (6)"));
         assert!(expanded.contains("cargo test --workspace"));
         assert!(expanded.contains("sub:research · local/qwen3.5-9b"));
-        assert!(expanded.contains("\x1b[28;1H") && expanded.contains("\x1b[29;1H"));
+        assert!(
+            expanded.contains("sub:research#2 · local/qwen3.5-9b"),
+            "duplicate concurrent subagent roles must auto-number: {expanded}"
+        );
+        assert!(expanded.contains("sub:reviewer · gemini/gemini-2.5-flash"));
 
-        // Dropping task guards collapses tray back to 0 rows cleanly and records recent tasks!
+        // Completing fast tools holds `✓` in `visible_entries()` during turn, then `clear_finished()` collapses to 0!
         g1.finish("exit 0", 0);
         drop(g2);
+        drop(g3);
+        drop(g4);
+        g5.finish("Cargo.toml (42 lines)", 0);
+        g6.finish("'SIGWINCH' (3 hits)", 0);
+        assert_eq!(tray.active_count(), 0);
+        assert!(
+            !tray.visible_entries().is_empty(),
+            "completed fast tools should briefly hold with ✓ before idle"
+        );
+        tray.clear_finished();
         let collapsed = st
-            .build_dock_diff(false, &ta, &tray.active_entries())
+            .build_dock_diff(false, &ta, &tray.visible_entries())
             .expect("collapsed tray draw");
         assert_eq!(st.tray_rows, 0);
+        assert_eq!(st.input_top_row(), 28, "input line must return to resting row 28");
         assert!(!collapsed.contains("active tasks"));
-        assert_eq!(tray.recent_completed().len(), 2);
+        assert_eq!(tray.recent_completed().len(), 6);
+
+        // Resize wipe + settle test: narrowing 100x30 -> 50x22 wipes wrapped rows & settles cleanly!
+        let wipe = st.begin_resize_wipe(50, 22).expect("first resize frame wipes dock");
+        assert!(wipe.contains("\x1b[?7l\x1b[r"));
+        assert!(st.begin_resize_wipe(48, 20).is_none(), "mid-drag frame stays hidden");
+        let settle = st
+            .settle_resize_prefix(0, true)
+            .expect("forced settle restores DECSTBM");
+        assert!(settle.contains("\x1b[1;16r"));
+        assert!(st.input_needs_redraw);
     }
 
     #[test]
