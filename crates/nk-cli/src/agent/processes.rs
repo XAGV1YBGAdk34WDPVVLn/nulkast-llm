@@ -319,8 +319,15 @@ mod tests {
             .unwrap();
         assert!(sum.contains("bg_1"));
         mgr.write_stdin("bg_1", "hello-nk\n").unwrap();
-        let (_, out) = mgr.read("bg_1", 150, false, 4000).unwrap();
-        assert!(out.contains("ECHO:hello-nk"), "got: {out}");
+        let mut combined = String::new();
+        for _ in 0..60 {
+            let (_, out) = mgr.read("bg_1", 50, false, 4000).unwrap();
+            combined.push_str(&out);
+            if combined.contains("ECHO:hello-nk") {
+                break;
+            }
+        }
+        assert!(combined.contains("ECHO:hello-nk"), "got: {combined}");
         let (ls_sum, ls_body) = mgr.list();
         assert!(ls_sum.contains("1 running"));
         assert!(ls_body.contains("bg_1"));
