@@ -234,6 +234,121 @@ pub fn readonly_tool_schemas() -> Vec<serde_json::Value> {
         serde_json::json!({
             "type": "function",
             "function": {
+                "name": "glob_files",
+                "description": "Recursively find workspace files matching a glob pattern (supports `*`, `**`, `?`, e.g. `**/*.rs`, `src/**/test_*.py`).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "pattern": { "type": "string", "description": "Glob pattern relative to `path` (e.g. `**/*.rs`, `*.toml`)" },
+                        "path": { "type": "string", "description": "Optional starting subdirectory (default '.')" },
+                        "max_results": { "type": "integer", "description": "Max files to return (default 200, max 500)" }
+                    },
+                    "required": ["pattern"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "read_image",
+                "description": "Inspect an image file (PNG, JPEG, GIF, WebP, BMP) in the workspace, returning metadata and attaching it visually for multimodal models.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Workspace-relative path to the image file" }
+                    },
+                    "required": ["path"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "web_fetch",
+                "description": "Fetch an HTTP(S) URL and extract clean readable text (HTML stripped).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string", "description": "Full http:// or https:// URL" },
+                        "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds (5..60, default 20)" }
+                    },
+                    "required": ["url"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "search_web",
+                "description": "Search the public web and return top result titles, URLs, and snippets.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Search query" },
+                        "max_results": { "type": "integer", "description": "Max results (1..15, default 8)" }
+                    },
+                    "required": ["query"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "todo_read",
+                "description": "Read the shared session task checklist (visible across main agent and subagents).",
+                "parameters": { "type": "object", "properties": {} }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "todo_write",
+                "description": "Create or update the shared session task checklist for tracking multi-step plans.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "tasks": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "id": { "type": "string" },
+                                    "content": { "type": "string" },
+                                    "status": { "type": "string", "enum": ["pending", "in_progress", "completed", "cancelled"] },
+                                    "owner": { "type": "string" }
+                                },
+                                "required": ["content"]
+                            }
+                        },
+                        "merge": { "type": "boolean", "description": "If true, upsert tasks by `id`; if false (default), replace the entire list." }
+                    },
+                    "required": ["tasks"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "ask_user",
+                "description": "Ask the user a structured clarification question (optionally with numbered choices) mid-turn and receive their answer.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "question": { "type": "string", "description": "Clear, concise question to ask the user" },
+                        "options": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Optional numbered choices the user can pick from"
+                        },
+                        "allow_freeform": { "type": "boolean", "description": "Allow custom text reply in addition to choices (default true)" }
+                    },
+                    "required": ["question"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
                 "name": "search_history",
                 "description": "Search full verbatim session history in SQLite (including shaken or compacted tool outputs).",
                 "parameters": {
@@ -301,12 +416,64 @@ pub fn builtin_tool_schemas() -> Vec<serde_json::Value> {
         serde_json::json!({
             "type": "function",
             "function": {
-                "name": "run_command",
-                "description": "Execute a shell command inside the workspace directory.",
+                "name": "delete_file",
+                "description": "Delete a file (or empty directory) inside the workspace.",
                 "parameters": {
                     "type": "object",
-                    "properties": { "command": { "type": "string" } },
+                    "properties": {
+                        "path": { "type": "string" }
+                    },
+                    "required": ["path"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "move_file",
+                "description": "Move or rename a file or directory inside the workspace.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "from": { "type": "string", "description": "Source workspace-relative path" },
+                        "to": { "type": "string", "description": "Destination workspace-relative path" }
+                    },
+                    "required": ["from", "to"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "run_command",
+                "description": "Execute a shell command inside the workspace (supports optional `cwd`, `timeout_secs` 1..600, and `background: true` for long-running/interactive processes).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": { "type": "string" },
+                        "cwd": { "type": "string", "description": "Optional workspace-relative working directory" },
+                        "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds (1..600, default 60)" },
+                        "background": { "type": "boolean", "description": "If true, start in background and return a `process_id` for `manage_process`" }
+                    },
                     "required": ["command"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "manage_process",
+                "description": "Inspect, read output from, send stdin to, or stop managed background processes started with `run_command(background=true)`.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["list", "read", "write", "stop"] },
+                        "process_id": { "type": "string", "description": "Process ID (e.g. `bg_1`), required for read/write/stop" },
+                        "input": { "type": "string", "description": "Text to send to stdin (for action=`write`; include `\\n` if needed)" },
+                        "wait_ms": { "type": "integer", "description": "Optional wait in ms before reading output (0..10000)" },
+                        "from_start": { "type": "boolean", "description": "If true, read full buffered output instead of only unread bytes" }
+                    },
+                    "required": ["action"]
                 }
             }
         }),
@@ -412,6 +579,15 @@ pub fn preview_tool_diff(root: &Path, name: &str, args: &serde_json::Value) -> O
                 out.push_str(&format!("+{ln}\n"));
             }
             Some(out)
+        }
+        "delete_file" => {
+            let rel = args.get("path")?.as_str()?;
+            Some(format!("--- a/{rel}\n+++ /dev/null (delete file)\n"))
+        }
+        "move_file" => {
+            let from = args.get("from")?.as_str()?;
+            let to = args.get("to")?.as_str()?;
+            Some(format!("--- a/{from}\n+++ b/{to} (move/rename)\n"))
         }
         _ => None,
     }
@@ -636,15 +812,117 @@ pub fn execute_tool_with_opts(
                 format!("Wrote {} bytes to {rel}", content.len()),
             ))
         }
+        "glob_files" => {
+            let pattern = args
+                .get("pattern")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("missing `pattern`")?;
+            let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+            let base = resolve_sandboxed(root, rel)?;
+            let max_results = args
+                .get("max_results")
+                .and_then(|v| v.as_u64())
+                .map(|n| (n as usize).clamp(1, 500))
+                .unwrap_or(200);
+            let mut hits = Vec::new();
+            glob_walk(&base, &base, root, pattern, &mut hits, max_results);
+            hits.sort();
+            let count = hits.len();
+            let summary = format!("{count} match(es)");
+            let body = if hits.is_empty() {
+                format!("No files matched `{pattern}` under `{rel}`.")
+            } else {
+                let mut out = hits.join("\n");
+                if count >= max_results {
+                    out.push_str(&format!("\n...[capped at {max_results} matches]"));
+                }
+                out
+            };
+            Ok((summary, body))
+        }
+        "read_image" => {
+            let rel = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or("missing `path`")?;
+            let (summary, report, _) = load_workspace_image(root, rel)?;
+            Ok((summary, report))
+        }
+        "delete_file" => {
+            let rel = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or("missing `path`")?;
+            let path = resolve_sandboxed(root, rel)?;
+            if path == root.canonicalize().unwrap_or_else(|_| root.to_path_buf()) {
+                return Err("refusing to delete workspace root".into());
+            }
+            let meta =
+                fs::symlink_metadata(&path).map_err(|e| format!("cannot delete {rel}: {e}"))?;
+            if meta.is_dir() {
+                fs::remove_dir(&path).map_err(|e| {
+                    format!("failed to remove directory {rel} (must be empty): {e}")
+                })?;
+            } else {
+                fs::remove_file(&path).map_err(|e| format!("failed to delete {rel}: {e}"))?;
+            }
+            Ok((format!("deleted {rel}"), format!("Deleted {rel}")))
+        }
+        "move_file" => {
+            let from_rel = args
+                .get("from")
+                .and_then(|v| v.as_str())
+                .ok_or("missing `from`")?;
+            let to_rel = args
+                .get("to")
+                .and_then(|v| v.as_str())
+                .ok_or("missing `to`")?;
+            let from_path = resolve_sandboxed(root, from_rel)?;
+            let to_path = resolve_sandboxed(root, to_rel)?;
+            if !from_path.exists() {
+                return Err(format!("source path does not exist: {from_rel}"));
+            }
+            if let Some(parent) = to_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            fs::rename(&from_path, &to_path)
+                .map_err(|e| format!("failed moving {from_rel} -> {to_rel}: {e}"))?;
+            Ok((
+                format!("moved {from_rel} -> {to_rel}"),
+                format!("Moved {from_rel} -> {to_rel}"),
+            ))
+        }
         "run_command" => {
             let cmd = args
                 .get("command")
                 .and_then(|v| v.as_str())
                 .ok_or("missing `command`")?;
+            let cwd_dir = match args
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(rel_cwd) => {
+                    let resolved = resolve_sandboxed(root, rel_cwd)?;
+                    if !resolved.is_dir() {
+                        return Err(format!("cwd is not a directory: {rel_cwd}"));
+                    }
+                    resolved
+                }
+                None => root.to_path_buf(),
+            };
+            let timeout_secs = args
+                .get("timeout_secs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(60)
+                .clamp(1, 600);
             let mut command = Command::new("bash");
             command
                 .args(["-lc", cmd])
-                .current_dir(root)
+                .current_dir(&cwd_dir)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -694,7 +972,7 @@ pub fn execute_tool_with_opts(
             let t_out = std::thread::spawn(move || drain_bounded(out_pipe));
             let t_err = std::thread::spawn(move || drain_bounded_err(err_pipe));
 
-            let deadline = Instant::now() + Duration::from_secs(60);
+            let deadline = Instant::now() + Duration::from_secs(timeout_secs);
             let mut timed_out = false;
             let status = loop {
                 if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
@@ -717,7 +995,9 @@ pub fn execute_tool_with_opts(
             let stdout_bytes = t_out.join().unwrap_or_default();
             let stderr_bytes = t_err.join().unwrap_or_default();
             if timed_out {
-                return Err("command timed out after 60s (process group terminated)".into());
+                return Err(format!(
+                    "command timed out after {timeout_secs}s (process group terminated)"
+                ));
             }
             let code = status.code().unwrap_or(-1);
             let mut combined = String::from_utf8_lossy(&stdout_bytes).to_string();
@@ -743,6 +1023,273 @@ pub fn execute_tool_with_opts(
         }
         other => Err(format!("unknown tool: {other}")),
     }
+}
+
+/// Load a workspace image (PNG/JPEG/GIF/WebP/BMP, max 8 MiB), extract dimensions if available,
+/// and return `(summary, text_report, data_uri)` for multimodal vision inspection.
+pub fn load_workspace_image(root: &Path, rel: &str) -> Result<(String, String, String), String> {
+    let path = resolve_sandboxed(root, rel)?;
+    let bytes = fs::read(&path).map_err(|e| format!("failed to read image {rel}: {e}"))?;
+    const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+    if bytes.is_empty() {
+        return Err(format!("image file is empty: {rel}"));
+    }
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err(format!(
+            "image {rel} is too large ({} bytes; max 8 MiB)",
+            bytes.len()
+        ));
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mime =
+        if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) || ext == "png" {
+            "image/png"
+        } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) || ext == "jpg" || ext == "jpeg" {
+            "image/jpeg"
+        } else if bytes.starts_with(b"GIF8") || ext == "gif" {
+            "image/gif"
+        } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP"
+            || ext == "webp"
+        {
+            "image/webp"
+        } else if bytes.starts_with(b"BM") || ext == "bmp" {
+            "image/bmp"
+        } else {
+            return Err(format!(
+                "unsupported image format for `{rel}` (supported: png, jpg, jpeg, gif, webp, bmp)"
+            ));
+        };
+
+    let dims = probe_image_dimensions(&bytes, mime);
+    let dim_str = dims
+        .map(|(w, h)| format!("{w}x{h}"))
+        .unwrap_or_else(|| "unknown".to_string());
+    let b64 = base64_encode_bytes(&bytes);
+    let data_uri = format!("data:{mime};base64,{b64}");
+    let summary = format!("{rel} ({mime}, {dim_str}, {}B)", bytes.len());
+    let report = format!(
+        "[read_image:{rel} mime={mime} dimensions={dim_str} bytes={}]\nImage loaded and attached for visual inspection.",
+        bytes.len()
+    );
+    Ok((summary, report, data_uri))
+}
+
+fn probe_image_dimensions(bytes: &[u8], mime: &str) -> Option<(u32, u32)> {
+    if mime == "image/png" && bytes.len() >= 24 && &bytes[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        return Some((w, h));
+    }
+    if mime == "image/gif" && bytes.len() >= 10 {
+        let w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+        let h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+        return Some((w, h));
+    }
+    if mime == "image/bmp" && bytes.len() >= 26 {
+        let w = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]).unsigned_abs();
+        let h = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]).unsigned_abs();
+        return Some((w, h));
+    }
+    if mime == "image/jpeg" && bytes.len() > 4 {
+        let mut i = 2usize;
+        while i + 9 < bytes.len() {
+            if bytes[i] != 0xFF {
+                break;
+            }
+            let marker = bytes[i + 1];
+            i += 2;
+            if marker == 0xD8 || marker == 0xD9 || marker == 0x01 || (0xD0..=0xD7).contains(&marker)
+            {
+                continue;
+            }
+            if i + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+            if seg_len < 2 || i + seg_len > bytes.len() {
+                break;
+            }
+            if matches!(
+                marker,
+                0xC0 | 0xC1
+                    | 0xC2
+                    | 0xC3
+                    | 0xC5
+                    | 0xC6
+                    | 0xC7
+                    | 0xC9
+                    | 0xCA
+                    | 0xCB
+                    | 0xCD
+                    | 0xCE
+                    | 0xCF
+            ) && seg_len >= 7
+            {
+                let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+                let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+                return Some((w, h));
+            }
+            i += seg_len;
+        }
+    }
+    None
+}
+
+fn base64_encode_bytes(bytes: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn glob_walk(
+    dir: &Path,
+    base: &Path,
+    workspace_root: &Path,
+    pattern: &str,
+    hits: &mut Vec<String>,
+    max_hits: usize,
+) {
+    if hits.len() >= max_hits {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    let has_slash = pattern.contains('/');
+    for entry in entries {
+        if hits.len() >= max_hits {
+            break;
+        }
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if matches!(
+            name.as_str(),
+            ".git" | "target" | "node_modules" | ".venv" | "__pycache__"
+        ) {
+            continue;
+        }
+        if path.is_dir() {
+            glob_walk(&path, base, workspace_root, pattern, hits, max_hits);
+        } else if path.is_file() {
+            let rel_to_base = path
+                .strip_prefix(base)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let matched = if has_slash {
+                glob_match(pattern, &rel_to_base)
+            } else {
+                glob_match(pattern, &name) || glob_match(pattern, &rel_to_base)
+            };
+            if matched {
+                let rel_ws = path
+                    .strip_prefix(workspace_root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                hits.push(rel_ws);
+            }
+        }
+    }
+}
+
+/// Recursive wildcard glob matcher supporting `*` (non-slash), `**` (any path segments), and `?`.
+/// Memoized in O(pattern_len * text_len) to prevent catastrophic backtracking.
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let cols = t.len() + 1;
+    let mut memo: Vec<Option<bool>> = vec![None; (p.len() + 1) * cols];
+
+    fn rec(
+        p: &[char],
+        t: &[char],
+        pi: usize,
+        ti: usize,
+        cols: usize,
+        memo: &mut [Option<bool>],
+    ) -> bool {
+        let key = pi * cols + ti;
+        if let Some(cached) = memo[key] {
+            return cached;
+        }
+        let ans = if pi == p.len() {
+            ti == t.len()
+        } else if p[pi] == '*' {
+            if pi + 1 < p.len() && p[pi + 1] == '*' {
+                if pi + 2 < p.len() && p[pi + 2] == '/' {
+                    // `**/` matches zero directories OR one-or-more segments ending at `/`
+                    let next_pi = pi + 3;
+                    let mut matched = rec(p, t, next_pi, ti, cols, memo);
+                    if !matched {
+                        for k in (ti + 1)..=t.len() {
+                            if t[k - 1] == '/' && rec(p, t, next_pi, k, cols, memo) {
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                    matched
+                } else {
+                    // Bare `**` matches any sequence including `/`
+                    let next_pi = pi + 2;
+                    let mut matched = false;
+                    for k in ti..=t.len() {
+                        if rec(p, t, next_pi, k, cols, memo) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    matched
+                }
+            } else {
+                // Single `*` matches zero or more non-`/` characters
+                let mut matched = false;
+                for k in ti..=t.len() {
+                    if k > ti && t[k - 1] == '/' {
+                        break;
+                    }
+                    if rec(p, t, pi + 1, k, cols, memo) {
+                        matched = true;
+                        break;
+                    }
+                }
+                matched
+            }
+        } else if p[pi] == '?' {
+            ti < t.len() && t[ti] != '/' && rec(p, t, pi + 1, ti + 1, cols, memo)
+        } else {
+            ti < t.len() && p[pi] == t[ti] && rec(p, t, pi + 1, ti + 1, cols, memo)
+        };
+        memo[key] = Some(ans);
+        ans
+    }
+
+    rec(&p, &t, 0, 0, cols, &mut memo)
 }
 
 fn grep_walk(
@@ -1031,5 +1578,78 @@ mod tests {
         assert!(clean.contains("test gamma ... FAILED"));
         assert!(clean.contains("panicked at src/lib.rs:42"));
         assert!(tokens_saved_by_filter() >= before);
+    }
+
+    #[test]
+    fn glob_move_delete_image_and_cwd_timeout_tools_work() {
+        let dir = std::env::temp_dir().join(format!("nk_tools_ext_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub/nested")).unwrap();
+        fs::write(dir.join("sub/nested/mod.rs"), "fn hi() {}\n").unwrap();
+        fs::write(dir.join("sub/other.txt"), "hello\n").unwrap();
+
+        assert!(glob_match("a/**/b", "a/b"));
+        assert!(glob_match("a/**/b", "a/x/y/b"));
+        assert!(!glob_match("a/**/b", "a/xb"));
+
+        let (sum, body) = execute_tool(
+            &dir,
+            "glob_files",
+            &serde_json::json!({"pattern": "**/*.rs"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(sum, "1 match(es)");
+        assert!(body.contains("sub/nested/mod.rs"), "got: {body}");
+
+        // Move and delete
+        execute_tool(
+            &dir,
+            "move_file",
+            &serde_json::json!({"from": "sub/other.txt", "to": "sub/moved.txt"}),
+            None,
+        )
+        .unwrap();
+        assert!(dir.join("sub/moved.txt").is_file());
+        execute_tool(
+            &dir,
+            "delete_file",
+            &serde_json::json!({"path": "sub/moved.txt"}),
+            None,
+        )
+        .unwrap();
+        assert!(!dir.join("sub/moved.txt").exists());
+
+        // Minimal 1x1 PNG header for read_image dimension probing
+        let png_hdr: [u8; 24] = [
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x20,
+        ];
+        fs::write(dir.join("preview.png"), png_hdr).unwrap();
+        let (isum, irep, uri) = load_workspace_image(&dir, "preview.png").unwrap();
+        assert!(isum.contains("16x32"), "got: {isum}");
+        assert!(irep.contains("image/png"));
+        assert!(uri.starts_with("data:image/png;base64,"));
+
+        // run_command with custom cwd and 1s timeout
+        let (_, pwd_out) = execute_tool(
+            &dir,
+            "run_command",
+            &serde_json::json!({"command": "pwd", "cwd": "sub/nested"}),
+            None,
+        )
+        .unwrap();
+        assert!(pwd_out.contains("sub/nested"), "got: {pwd_out}");
+
+        let to_err = execute_tool(
+            &dir,
+            "run_command",
+            &serde_json::json!({"command": "sleep 5", "timeout_secs": 1}),
+            None,
+        )
+        .unwrap_err();
+        assert!(to_err.contains("timed out after 1s"), "got: {to_err}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

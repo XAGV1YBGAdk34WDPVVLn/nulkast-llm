@@ -6,13 +6,16 @@ pub mod commands;
 pub mod config;
 pub mod dock;
 pub mod mcp;
+pub mod processes;
 pub mod repl;
 pub mod session;
 pub mod skills;
 pub mod subagents;
+pub mod tasks;
 pub mod theme;
 pub mod tools;
 pub mod typeahead;
+pub mod web;
 pub mod workspace;
 
 use clap::Args;

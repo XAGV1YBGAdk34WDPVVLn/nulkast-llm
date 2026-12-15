@@ -364,6 +364,18 @@ pub struct AgentConfig {
     /// Optional extra directories searched for `<dir>/<skill>/SKILL.md`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_skill_dirs: Vec<String>,
+    /// Optional extra directories searched for custom subagent `<dir>/*.md` definitions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_agent_dirs: Vec<String>,
+    /// Max tool-call steps per subagent run (default: 20, clamped 4..=40).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_max_steps: Option<usize>,
+    /// Max generation tokens per subagent turn (default: 4096, clamped 512..=16384).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_max_tokens: Option<usize>,
+    /// Timeout in seconds for each MCP JSON-RPC request (default: 30, clamped 3..=300).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_timeout_secs: Option<u64>,
 }
 
 impl AgentConfig {
@@ -450,6 +462,18 @@ impl AgentConfig {
         if !ovr.extra_skill_dirs.is_empty() {
             self.extra_skill_dirs = ovr.extra_skill_dirs;
         }
+        if !ovr.extra_agent_dirs.is_empty() {
+            self.extra_agent_dirs = ovr.extra_agent_dirs;
+        }
+        if ovr.subagent_max_steps.is_some() {
+            self.subagent_max_steps = ovr.subagent_max_steps;
+        }
+        if ovr.subagent_max_tokens.is_some() {
+            self.subagent_max_tokens = ovr.subagent_max_tokens;
+        }
+        if ovr.mcp_timeout_secs.is_some() {
+            self.mcp_timeout_secs = ovr.mcp_timeout_secs;
+        }
     }
 
     pub fn effective_economy_mode(&self) -> &'static str {
@@ -509,6 +533,18 @@ impl AgentConfig {
 
     pub fn effective_skills_enabled(&self) -> bool {
         self.skills_enabled.unwrap_or(true)
+    }
+
+    pub fn effective_subagent_max_steps(&self) -> usize {
+        self.subagent_max_steps.unwrap_or(20).clamp(4, 40)
+    }
+
+    pub fn effective_subagent_max_tokens(&self) -> usize {
+        self.subagent_max_tokens.unwrap_or(4096).clamp(512, 16_384)
+    }
+
+    pub fn effective_mcp_timeout_secs(&self) -> u64 {
+        self.mcp_timeout_secs.unwrap_or(30).clamp(3, 300)
     }
 
     /// Resolve active `(provider_name, ProviderConfig)` honoring explicit `--provider`,
@@ -659,16 +695,24 @@ pub fn normalize_economy_mode(raw: &str) -> Result<String, String> {
 
 pub fn effort_max_tokens(effort: &str) -> usize {
     match effort {
-        "off" | "low" => 2048,
-        "medium" => 4096,
-        "high" => 8192,
+        "off" | "low" => 4096,
+        "medium" => 8192,
+        "high" => 12288,
         _ => 16384,
     }
 }
 
+pub fn user_home_dir() -> Option<PathBuf> {
+    std::env::var("HOME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
 pub fn nk_home_dir() -> PathBuf {
-    if let Ok(h) = std::env::var("HOME") {
-        return PathBuf::from(h).join(".nk");
+    if let Some(h) = user_home_dir() {
+        return h.join(".nk");
     }
     PathBuf::from(".nk")
 }

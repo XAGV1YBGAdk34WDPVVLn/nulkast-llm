@@ -11,14 +11,17 @@ use super::client::NkClient;
 use super::config::{self, format_ctx_short, parse_ctx_value};
 use super::dock::{DockTerminal, TaskTray, TrayTaskKind};
 use super::mcp::McpManager;
+use super::processes::ProcessManager;
 use super::session::{self, SessionStore};
 use super::skills::{self, SkillMeta};
 use super::subagents::{self, SubagentDef, SubagentTaskSpec};
+use super::tasks::TaskList;
 use super::theme::{
     self, BOLD, BORDER_GRAY, CYAN, GRAY, GREEN, MAGENTA, StreamColorizer, WHITE, YELLOW,
 };
 use super::tools::{self, ActiveCommandHandle};
 use super::typeahead::TypeaheadQueue;
+use super::web;
 use super::workspace::{self, ProjectRules};
 
 struct TurnRuntimeCtx<'a> {
@@ -27,6 +30,9 @@ struct TurnRuntimeCtx<'a> {
     active_provider: &'a str,
     skills: &'a [SkillMeta],
     subagent_defs: &'a [SubagentDef],
+    tasks: Arc<Mutex<TaskList>>,
+    processes: Arc<Mutex<ProcessManager>>,
+    is_interactive: bool,
 }
 
 const DEFAULT_SYSTEM_PROMPT: &str = "You are NulKast, a concise, accurate local coding assistant. \
@@ -103,17 +109,152 @@ fn reload_session_cfg(
     next
 }
 
-fn is_parallel_readonly_tool(name: &str, mcp: &McpManager) -> bool {
-    !mcp.has_tool(name)
+fn subagent_specs_need_write_approval(
+    specs: &[SubagentTaskSpec],
+    defs: &[SubagentDef],
+    mode: &str,
+    auto_yes: bool,
+) -> bool {
+    if auto_yes || mode != "agent" {
+        return false;
+    }
+    specs.iter().any(|s| {
+        let role = if s.role.trim().is_empty() {
+            "research"
+        } else {
+            s.role.trim()
+        };
+        defs.iter()
+            .find(|d| d.name.eq_ignore_ascii_case(role))
+            .map(|d| !d.read_only)
+            .unwrap_or(false)
+    })
+}
+
+fn is_parallel_readonly_tool(name: &str, mcp: &Arc<Mutex<McpManager>>) -> bool {
+    let is_mcp = mcp.lock().map(|m| m.has_tool(name)).unwrap_or(false);
+    !is_mcp
         && matches!(
             name,
             "read_file"
                 | "list_dir"
                 | "grep_search"
                 | "repo_map"
+                | "glob_files"
+                | "read_image"
+                | "web_fetch"
+                | "search_web"
+                | "todo_read"
                 | "load_skill"
                 | "invoke_subagent"
         )
+}
+
+fn make_subagent_approver(
+    workspace: PathBuf,
+    is_interactive: bool,
+) -> Option<subagents::SubagentApprover> {
+    if !is_interactive {
+        return None;
+    }
+    let prompt_lock = Arc::new(Mutex::new(()));
+    Some(Arc::new(
+        move |role: &str, tool_name: &str, args: &serde_json::Value| {
+            let _guard = match prompt_lock.lock() {
+                Ok(g) => g,
+                Err(_) => return false,
+            };
+            let args_preview = serde_json::to_string(args).unwrap_or_default();
+            println!(
+                "\n{}",
+                theme::tool_header(&format!("subagent:{role} -> {tool_name}"), &args_preview)
+            );
+            if let Some(diff_preview) = tools::preview_tool_diff(&workspace, tool_name, args) {
+                print!("{}", theme::colorize_diff(&diff_preview));
+            }
+            print!("  Approve subagent `{role}` tool `{tool_name}`? [y/N] ");
+            let _ = io::stdout().flush();
+            let mut ans = String::new();
+            if io::stdin().read_line(&mut ans).is_err() {
+                return false;
+            }
+            matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+        },
+    ))
+}
+
+fn run_ask_user_prompt(
+    args: &serde_json::Value,
+    is_interactive: bool,
+) -> Result<(String, String), String> {
+    let question = args
+        .get("question")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing `question` for `ask_user`".to_string())?;
+    let options: Vec<String> = args
+        .get("options")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let allow_freeform = args
+        .get("allow_freeform")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    if !is_interactive {
+        return Ok((
+            "non-interactive".into(),
+            "Interactive user input is unavailable in non-interactive (`-p`) mode. Proceed with your best judgment and state any assumptions clearly.".into(),
+        ));
+    }
+
+    println!(
+        "\n{} {}",
+        theme::paint(&format!("{BOLD}{CYAN}"), "?"),
+        theme::paint(WHITE, question)
+    );
+    for (idx, opt) in options.iter().enumerate() {
+        println!(
+            "  {} {}",
+            theme::paint(YELLOW, &format!("{}.", idx + 1)),
+            opt
+        );
+    }
+    if options.is_empty() {
+        print!("  Your answer: ");
+    } else if allow_freeform {
+        print!("  Choice [1-{}] or custom answer: ", options.len());
+    } else {
+        print!("  Choice [1-{}]: ", options.len());
+    }
+    let _ = io::stdout().flush();
+    let mut ans = String::new();
+    let _ = io::stdin().read_line(&mut ans);
+    let trimmed = ans.trim();
+    if trimmed.is_empty() {
+        return Ok((
+            "skipped".into(),
+            "User left the question blank (no preference specified).".into(),
+        ));
+    }
+    if let Ok(num) = trimmed.parse::<usize>()
+        && num >= 1
+        && num <= options.len()
+    {
+        let chosen = &options[num - 1];
+        return Ok((
+            format!("option #{num}"),
+            format!("User selected option #{num}: {chosen}"),
+        ));
+    }
+    Ok(("answered".into(), format!("User answered: {trimmed}")))
 }
 
 fn format_subagent_outcomes(
@@ -188,25 +329,37 @@ fn compose_default_system_prompt(
 }
 
 fn load_skill_tool_schema(skills: &[SkillMeta]) -> serde_json::Value {
+    const MAX_SCHEMA_NAMES: usize = 96;
     let names: String = skills
         .iter()
-        .take(24)
+        .take(MAX_SCHEMA_NAMES)
         .map(|s| s.name.as_str())
         .collect::<Vec<_>>()
         .join(", ");
+    let avail_note = if skills.is_empty() {
+        "No startup skills indexed; pass a direct path to a SKILL.md file or skill directory."
+            .to_string()
+    } else if skills.len() > MAX_SCHEMA_NAMES {
+        format!(
+            "Available: [{names}, ... +{} more] (or pass a direct SKILL.md path).",
+            skills.len() - MAX_SCHEMA_NAMES
+        )
+    } else {
+        format!("Available: [{names}] (or pass a direct SKILL.md path).")
+    };
     serde_json::json!({
         "type": "function",
         "function": {
             "name": "load_skill",
             "description": format!(
-                "Load the full SKILL.md workflow instructions and bundled script paths for a named skill on demand. Available: [{names}]."
+                "Load the full SKILL.md workflow instructions and bundled script paths for a named skill or direct SKILL.md path on demand. {avail_note}"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "name": {
                         "type": "string",
-                        "description": "Exact skill name from <available_skills>."
+                        "description": "Skill name from <available_skills> or a direct relative/~/absolute path to a SKILL.md file or skill directory."
                     }
                 },
                 "required": ["name"]
@@ -217,7 +370,7 @@ fn load_skill_tool_schema(skills: &[SkillMeta]) -> serde_json::Value {
 
 fn build_active_tool_defs(
     mode: &str,
-    mcp_mgr: &McpManager,
+    mcp_mgr: &Arc<Mutex<McpManager>>,
     skills: &[SkillMeta],
     sub_defs: &[SubagentDef],
     cfg: &config::AgentConfig,
@@ -225,18 +378,16 @@ fn build_active_tool_defs(
     let defs = match mode {
         "agent" => {
             let mut d = tools::builtin_tool_schemas();
-            if !skills.is_empty() {
-                d.push(load_skill_tool_schema(skills));
-            }
+            d.push(load_skill_tool_schema(skills));
             d.push(subagents::invoke_subagent_tool_schema(sub_defs));
-            d.extend(mcp_mgr.tool_schemas_for_budget(cfg.effective_lazy_mcp()));
+            if let Ok(m) = mcp_mgr.lock() {
+                d.extend(m.tool_schemas_for_budget(cfg.effective_lazy_mcp()));
+            }
             d
         }
         "plan" => {
             let mut d = tools::readonly_tool_schemas();
-            if !skills.is_empty() {
-                d.push(load_skill_tool_schema(skills));
-            }
+            d.push(load_skill_tool_schema(skills));
             d.push(subagents::invoke_subagent_tool_schema(sub_defs));
             d
         }
@@ -534,7 +685,8 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
     } else {
         Vec::new()
     };
-    let mut subagent_defs: Vec<SubagentDef> = subagents::discover_subagents(&workspace);
+    let mut subagent_defs: Vec<SubagentDef> =
+        subagents::discover_subagents(&workspace, &cfg.extra_agent_dirs);
     let system_prompt = custom_system
         .clone()
         .unwrap_or_else(|| compose_default_system_prompt(&project_rules, &skills, &cfg));
@@ -577,7 +729,12 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
     }
 
     let mut ckpt = TurnCheckpointer::new(workspace.clone());
-    let mut mcp = McpManager::load_for_workspace(&workspace);
+    let mcp = Arc::new(Mutex::new(McpManager::load_for_workspace_with_timeout(
+        &workspace,
+        cfg.effective_mcp_timeout_secs(),
+    )));
+    let task_list = Arc::new(Mutex::new(TaskList::new()));
+    let proc_mgr = Arc::new(Mutex::new(ProcessManager::new()));
     let mut pending_images: Vec<String> = Vec::new();
     let mut pending_shell_context: Vec<String> = Vec::new();
     let mut dock = DockTerminal::new(short_model(&model), mode.clone(), effort.clone());
@@ -621,6 +778,9 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
             active_provider: &active_provider,
             skills: &skills,
             subagent_defs: &subagent_defs,
+            tasks: Arc::clone(&task_list),
+            processes: Arc::clone(&proc_mgr),
+            is_interactive: false,
         };
         run_agent_turn(
             &client,
@@ -635,7 +795,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
             &mut session_id,
             &mut messages,
             &mut ckpt,
-            &mut mcp,
+            &mcp,
             &mut dock,
             &typeahead,
             &active_cmd,
@@ -1932,8 +2092,12 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                             }
                         }
                     } else {
-                        match skills::load_skill_body(&skills, arg, cfg.effective_tool_max_chars())
-                        {
+                        match skills::load_skill_body_in_workspace(
+                            Some(&workspace),
+                            &skills,
+                            arg,
+                            cfg.effective_tool_max_chars(),
+                        ) {
                             Ok((sum, body)) => {
                                 println!(
                                     "{} {}\n{}",
@@ -1977,7 +2141,8 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                             );
                         }
                     } else if arg.eq_ignore_ascii_case("reload") {
-                        subagent_defs = subagents::discover_subagents(&workspace);
+                        subagent_defs =
+                            subagents::discover_subagents(&workspace, &cfg.extra_agent_dirs);
                         let (defs, toks) =
                             build_active_tool_defs(&mode, &mcp, &skills, &subagent_defs, &cfg);
                         tool_defs = defs;
@@ -2005,7 +2170,10 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                             let amodel = sp.next().map(str::trim).filter(|s| !s.is_empty());
                             match subagents::scaffold_subagent(&workspace, aname, amodel) {
                                 Ok(path) => {
-                                    subagent_defs = subagents::discover_subagents(&workspace);
+                                    subagent_defs = subagents::discover_subagents(
+                                        &workspace,
+                                        &cfg.extra_agent_dirs,
+                                    );
                                     let (defs, toks) = build_active_tool_defs(
                                         &mode,
                                         &mcp,
@@ -2120,19 +2288,31 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                                 &typeahead,
                                 true,
                             );
-                            let guard = dock.spawn_stream_hotkey_guard(
-                                Arc::clone(&cancel),
-                                Arc::clone(&verbose),
-                                typeahead.clone(),
-                                active_cmd.clone(),
-                                detail,
+                            let specs_one = vec![SubagentTaskSpec {
+                                role: role.to_string(),
+                                prompt: task_prompt.to_string(),
+                                model_override: inline_model,
+                            }];
+                            let needs_approval = subagent_specs_need_write_approval(
+                                &specs_one,
+                                &subagent_defs,
+                                &mode,
+                                auto_yes,
                             );
+                            let guard = if needs_approval {
+                                None
+                            } else {
+                                dock.spawn_stream_hotkey_guard(
+                                    Arc::clone(&cancel),
+                                    Arc::clone(&verbose),
+                                    typeahead.clone(),
+                                    active_cmd.clone(),
+                                    detail,
+                                )
+                            };
+                            let sub_approver = make_subagent_approver(workspace.clone(), true);
                             let outcomes = subagents::run_subagents_parallel(
-                                vec![SubagentTaskSpec {
-                                    role: role.to_string(),
-                                    prompt: task_prompt.to_string(),
-                                    model_override: inline_model,
-                                }],
+                                specs_one,
                                 &subagent_defs,
                                 &skills,
                                 &cfg,
@@ -2147,6 +2327,9 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                                 &cancel,
                                 cfg.effective_tool_max_chars(),
                                 cfg.effective_smart_tool_filter(),
+                                Some(Arc::clone(&mcp)),
+                                Some(Arc::clone(&task_list)),
+                                sub_approver,
                             )
                             .await;
                             if let Some((stop, handle)) = guard {
@@ -2185,6 +2368,31 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                     }
                 }
                 "/tasks" => {
+                    let checklist_items = task_list
+                        .lock()
+                        .ok()
+                        .filter(|tl| !tl.items().is_empty())
+                        .map(|tl| tl.format_report().1);
+                    if let Some(report) = checklist_items {
+                        println!(
+                            "{}\n{report}",
+                            theme::paint(&format!("{BOLD}{CYAN}"), "Session Checklist")
+                        );
+                    }
+                    let bg_report = proc_mgr
+                        .lock()
+                        .ok()
+                        .map(|mut pm| pm.list())
+                        .filter(|(sum, _)| !sum.starts_with("0 "));
+                    if let Some((sum, body)) = bg_report {
+                        println!(
+                            "{}\n{body}",
+                            theme::paint(
+                                &format!("{BOLD}{CYAN}"),
+                                &format!("Background Processes ({sum})")
+                            )
+                        );
+                    }
                     let active = dock.tray().active_entries();
                     let recent = dock.tray().recent_completed();
                     if active.is_empty() && recent.is_empty() {
@@ -2372,13 +2580,24 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                             specs.len()
                         ));
                         dock.render_status_line(verbose.load(Ordering::Relaxed), &typeahead, true);
-                        let guard = dock.spawn_stream_hotkey_guard(
-                            Arc::clone(&cancel),
-                            Arc::clone(&verbose),
-                            typeahead.clone(),
-                            active_cmd.clone(),
-                            detail,
+                        let needs_approval = subagent_specs_need_write_approval(
+                            &specs,
+                            &subagent_defs,
+                            &mode,
+                            auto_yes,
                         );
+                        let guard = if needs_approval {
+                            None
+                        } else {
+                            dock.spawn_stream_hotkey_guard(
+                                Arc::clone(&cancel),
+                                Arc::clone(&verbose),
+                                typeahead.clone(),
+                                active_cmd.clone(),
+                                detail,
+                            )
+                        };
+                        let sub_approver = make_subagent_approver(workspace.clone(), true);
                         let outcomes = subagents::run_subagents_parallel(
                             specs,
                             &subagent_defs,
@@ -2395,6 +2614,9 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                             &cancel,
                             cfg.effective_tool_max_chars(),
                             cfg.effective_smart_tool_filter(),
+                            Some(Arc::clone(&mcp)),
+                            Some(Arc::clone(&task_list)),
+                            sub_approver,
                         )
                         .await;
                         if let Some((stop, handle)) = guard {
@@ -2430,22 +2652,32 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
                 }
                 "/mcp" => {
                     if arg == "reload" {
-                        mcp = McpManager::load_for_workspace(&workspace);
+                        let reloaded = McpManager::load_for_workspace_with_timeout(
+                            &workspace,
+                            cfg.effective_mcp_timeout_secs(),
+                        );
+                        if let Ok(mut guard) = mcp.lock() {
+                            *guard = reloaded;
+                        }
                         let (defs, toks) =
                             build_active_tool_defs(&mode, &mcp, &skills, &subagent_defs, &cfg);
                         tool_defs = defs;
                         tool_schema_tokens = toks;
                     }
-                    println!(
-                        "MCP servers: {:?} ({} tools{})",
-                        mcp.server_names(),
-                        mcp.tool_schemas().len(),
-                        if cfg.effective_lazy_mcp() && mcp.tool_schemas().len() > 1 {
-                            " -> collapsed to 1 lazy proxy"
-                        } else {
-                            ""
-                        }
-                    );
+                    if let Ok(m) = mcp.lock() {
+                        println!(
+                            "MCP servers: {:?} ({} tools{}, {} resources, {} prompts)",
+                            m.server_names(),
+                            m.tool_schemas().len(),
+                            if cfg.effective_lazy_mcp() && m.tool_schemas().len() > 1 {
+                                " -> collapsed to 1 lazy proxy"
+                            } else {
+                                ""
+                            },
+                            m.resource_count(),
+                            m.prompt_count(),
+                        );
+                    }
                 }
                 "/image" => {
                     if arg.is_empty() {
@@ -2669,6 +2901,9 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
             active_provider: &active_provider,
             skills: &skills,
             subagent_defs: &subagent_defs,
+            tasks: Arc::clone(&task_list),
+            processes: Arc::clone(&proc_mgr),
+            is_interactive: true,
         };
         if let Err(e) = run_agent_turn(
             &client,
@@ -2683,7 +2918,7 @@ pub async fn run_repl(args: AgentArgs) -> Result<(), String> {
             &mut session_id,
             &mut messages,
             &mut ckpt,
-            &mut mcp,
+            &mcp,
             &mut dock,
             &typeahead,
             &active_cmd,
@@ -2747,7 +2982,7 @@ async fn run_agent_turn(
     session_id: &mut String,
     messages: &mut Vec<serde_json::Value>,
     ckpt: &mut TurnCheckpointer,
-    mcp: &mut McpManager,
+    mcp: &Arc<Mutex<McpManager>>,
     dock: &mut DockTerminal,
     typeahead: &TypeaheadQueue,
     active_cmd: &ActiveCommandHandle,
@@ -3296,6 +3531,7 @@ async fn run_agent_turn(
         let mut tool_guard: Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)> = None;
         let mut cancelled_tools = false;
         let mut tc_idx = 0usize;
+        let mut step_image_attachments: Vec<(String, String)> = Vec::new();
         while tc_idx < turn.tool_calls.len() {
             if is_parallel_readonly_tool(&turn.tool_calls[tc_idx].name, mcp) {
                 let mut run_end = tc_idx + 1;
@@ -3312,8 +3548,7 @@ async fn run_agent_turn(
                         .map(|t| t.name.as_str())
                         .collect::<Vec<_>>()
                         .join(", ");
-                    let has_subagent_in_burst =
-                        burst.iter().any(|t| t.name == "invoke_subagent");
+                    let has_subagent_in_burst = burst.iter().any(|t| t.name == "invoke_subagent");
                     let status_lbl = if has_subagent_in_burst {
                         format!("running {n} parallel subagent/tool tasks...")
                     } else {
@@ -3324,7 +3559,27 @@ async fn run_agent_turn(
                     }
                     dock.set_status(&status_lbl);
                     dock.render_status_line(verbose.load(Ordering::Relaxed), typeahead, true);
-                    if tool_guard.is_none() {
+                    let burst_needs_subagent_approval = burst.iter().any(|tc| {
+                        tc.name == "invoke_subagent"
+                            && serde_json::from_str::<serde_json::Value>(&tc.arguments)
+                                .ok()
+                                .and_then(|a| parse_invoke_subagent_specs(&a).ok())
+                                .map(|sp| {
+                                    subagent_specs_need_write_approval(
+                                        &sp,
+                                        rt.subagent_defs,
+                                        mode,
+                                        *auto_yes,
+                                    )
+                                })
+                                .unwrap_or(false)
+                    });
+                    if burst_needs_subagent_approval {
+                        if let Some((stop_flag, handle)) = tool_guard.take() {
+                            stop_flag.store(true, Ordering::Relaxed);
+                            let _ = handle.join();
+                        }
+                    } else if tool_guard.is_none() {
                         tool_guard = dock.spawn_stream_hotkey_guard(
                             Arc::clone(&tool_cancel),
                             Arc::clone(verbose),
@@ -3334,9 +3589,10 @@ async fn run_agent_turn(
                         );
                     }
 
-                    let mut handles: Vec<
-                        tokio::task::JoinHandle<Result<(String, String), String>>,
-                    > = Vec::with_capacity(n);
+                    type ParallelToolResult =
+                        Result<(String, String, Option<(String, String)>), String>;
+                    let mut handles: Vec<tokio::task::JoinHandle<ParallelToolResult>> =
+                        Vec::with_capacity(n);
                     let tray = dock.tray();
                     for tc in burst {
                         let ws_owned = workspace.to_path_buf();
@@ -3355,6 +3611,10 @@ async fn run_agent_turn(
                             let auto_yes_val = *auto_yes;
                             let tray_cl = tray.clone();
                             let cancel_cl = Arc::clone(&tool_cancel);
+                            let mcp_cl = Arc::clone(mcp);
+                            let tasks_cl = Arc::clone(&rt.tasks);
+                            let approver =
+                                make_subagent_approver(ws_owned.clone(), rt.is_interactive);
                             handles.push(tokio::spawn(async move {
                                 let specs = parse_invoke_subagent_specs(&parsed_args)?;
                                 let count = specs.len();
@@ -3374,9 +3634,13 @@ async fn run_agent_turn(
                                     &cancel_cl,
                                     tool_max_chars,
                                     smart_filter,
+                                    Some(mcp_cl),
+                                    Some(tasks_cl),
+                                    approver,
                                 )
                                 .await;
-                                Ok(format_subagent_outcomes(count, outcomes))
+                                let (sum, body) = format_subagent_outcomes(count, outcomes);
+                                Ok((sum, body, None))
                             }));
                         } else if name_owned == "load_skill" {
                             let sname = parsed_args
@@ -3389,7 +3653,12 @@ async fn run_agent_turn(
                             let skills_cl = rt.skills.to_vec();
                             handles.push(tokio::spawn(async move {
                                 let res = tokio::task::spawn_blocking(move || {
-                                    skills::load_skill_body(&skills_cl, &sname, tool_max_chars)
+                                    skills::load_skill_body_in_workspace(
+                                        Some(&ws_owned),
+                                        &skills_cl,
+                                        &sname,
+                                        tool_max_chars,
+                                    )
                                 })
                                 .await
                                 .map_err(|e| format!("load_skill task panicked: {e}"))?;
@@ -3398,12 +3667,93 @@ async fn run_agent_turn(
                                     Err(e) => format!("error: {e}"),
                                 };
                                 tray_guard.finish(sum, 0);
-                                res
+                                res.map(|(s, o)| (s, o, None))
+                            }));
+                        } else if name_owned == "web_fetch" {
+                            let url = parsed_args
+                                .get("url")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let to = parsed_args
+                                .get("timeout_secs")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(20);
+                            let tray_guard =
+                                tray.begin(TrayTaskKind::Tool, "web_fetch", "web", &url);
+                            handles.push(tokio::spawn(async move {
+                                let res = web::web_fetch(&url, tool_max_chars, to).await;
+                                let sum = res
+                                    .as_ref()
+                                    .map(|(s, _)| s.clone())
+                                    .unwrap_or_else(|e| format!("error: {e}"));
+                                tray_guard.finish(sum, 0);
+                                res.map(|(s, o)| (s, o, None))
+                            }));
+                        } else if name_owned == "search_web" {
+                            let q = parsed_args
+                                .get("query")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let lim = parsed_args
+                                .get("max_results")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(8) as usize;
+                            let tray_guard =
+                                tray.begin(TrayTaskKind::Tool, "search_web", "web", &q);
+                            handles.push(tokio::spawn(async move {
+                                let res = web::search_web(&q, lim).await;
+                                let sum = res
+                                    .as_ref()
+                                    .map(|(s, _)| s.clone())
+                                    .unwrap_or_else(|e| format!("error: {e}"));
+                                tray_guard.finish(sum, 0);
+                                res.map(|(s, o)| (s, o, None))
+                            }));
+                        } else if name_owned == "todo_read" {
+                            let tasks_cl = Arc::clone(&rt.tasks);
+                            let tray_guard =
+                                tray.begin(TrayTaskKind::Tool, "todo_read", "tasks", "list");
+                            handles.push(tokio::spawn(async move {
+                                let res = tasks_cl
+                                    .lock()
+                                    .map(|g| g.format_report())
+                                    .map_err(|_| "task list lock poisoned".to_string());
+                                let sum = res
+                                    .as_ref()
+                                    .map(|(s, _)| s.clone())
+                                    .unwrap_or_else(|e| format!("error: {e}"));
+                                tray_guard.finish(sum, 0);
+                                res.map(|(s, o)| (s, o, None))
+                            }));
+                        } else if name_owned == "read_image" {
+                            let rel = parsed_args
+                                .get("path")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let tray_guard =
+                                tray.begin(TrayTaskKind::Tool, "read_image", "img", &rel);
+                            handles.push(tokio::spawn(async move {
+                                let rel_cl = rel.clone();
+                                let res = tokio::task::spawn_blocking(move || {
+                                    tools::load_workspace_image(&ws_owned, &rel_cl)
+                                })
+                                .await
+                                .map_err(|e| format!("read_image task panicked: {e}"))?;
+                                let sum = res
+                                    .as_ref()
+                                    .map(|(s, _, _)| s.clone())
+                                    .unwrap_or_else(|e| format!("error: {e}"));
+                                tray_guard.finish(sum, 0);
+                                res.map(|(s, o, uri)| (s, o, Some((rel, uri))))
                             }));
                         } else {
                             let arg_hint = parsed_args
                                 .get("path")
                                 .or_else(|| parsed_args.get("query"))
+                                .or_else(|| parsed_args.get("pattern"))
                                 .and_then(|v| v.as_str())
                                 .unwrap_or(".");
                             let tray_guard = tray.begin(
@@ -3430,7 +3780,7 @@ async fn run_agent_turn(
                                     Err(e) => format!("error: {e}"),
                                 };
                                 tray_guard.finish(sum, 0);
-                                res
+                                res.map(|(s, o)| (s, o, None))
                             }));
                         }
                     }
@@ -3479,7 +3829,12 @@ async fn run_agent_turn(
                     let mut burst_msgs = Vec::with_capacity(n);
                     for (tc, exec_res) in burst.iter().zip(results) {
                         let (summary, mut output) = match exec_res {
-                            Ok((s, o)) => (s, o),
+                            Ok((s, o, maybe_img)) => {
+                                if let Some(img) = maybe_img {
+                                    step_image_attachments.push(img);
+                                }
+                                (s, o)
+                            }
                             Err(e) => (format!("error: {e}"), format!("ERROR: {e}")),
                         };
                         total_tool_calls += 1;
@@ -3523,13 +3878,23 @@ async fn run_agent_turn(
             let tc = &turn.tool_calls[tc_idx];
             let parsed_args: serde_json::Value =
                 serde_json::from_str(&tc.arguments).unwrap_or_else(|_| serde_json::json!({}));
-            let is_write = matches!(tc.name.as_str(), "edit_file" | "write_file" | "run_command");
+            let is_write = matches!(
+                tc.name.as_str(),
+                "edit_file" | "write_file" | "delete_file" | "move_file" | "run_command"
+            ) || (tc.name == "manage_process"
+                && matches!(
+                    parsed_args
+                        .get("action")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(""),
+                    "write" | "stop"
+                ));
             if is_write && mode == "plan" {
                 let blocked = serde_json::json!({
                     "role": "tool",
                     "tool_call_id": tc.id,
                     "name": tc.name,
-                    "content": "ERROR: Mutating tools (`edit_file`, `write_file`, `run_command`) are disabled in `plan` mode. Use read-only tools and present your implementation plan to the user."
+                    "content": "ERROR: Mutating tools (`edit_file`, `write_file`, `delete_file`, `move_file`, `run_command`, `manage_process(write|stop)`) are disabled in `plan` mode. Use read-only tools and present your implementation plan to the user."
                 });
                 messages.push(blocked.clone());
                 if let Some(st) = store
@@ -3584,11 +3949,22 @@ async fn run_agent_turn(
             }
             if tc.name == "run_command" {
                 ckpt.ensure_snapshot_before_write();
-            } else if matches!(tc.name.as_str(), "edit_file" | "write_file")
+            } else if matches!(tc.name.as_str(), "edit_file" | "write_file" | "delete_file")
                 && let Some(rel) = parsed_args.get("path").and_then(|v| v.as_str())
                 && let Ok(abs) = tools::resolve_sandboxed(workspace, rel)
             {
                 ckpt.record_before_file_write(&abs);
+            } else if tc.name == "move_file" {
+                if let Some(from_rel) = parsed_args.get("from").and_then(|v| v.as_str())
+                    && let Ok(abs) = tools::resolve_sandboxed(workspace, from_rel)
+                {
+                    ckpt.record_before_file_write(&abs);
+                }
+                if let Some(to_rel) = parsed_args.get("to").and_then(|v| v.as_str())
+                    && let Ok(abs) = tools::resolve_sandboxed(workspace, to_rel)
+                {
+                    ckpt.record_before_file_write(&abs);
+                }
             }
 
             let (tool_status, full_detail) = match tc.name.as_str() {
@@ -3663,6 +4039,7 @@ async fn run_agent_turn(
                     Arc::clone(&active_detail),
                 );
             }
+            let is_mcp_tool = mcp.lock().map(|m| m.has_tool(&tc.name)).unwrap_or(false);
             let exec_res = if tc.name == "load_skill" {
                 let sname = parsed_args
                     .get("name")
@@ -3672,7 +4049,12 @@ async fn run_agent_turn(
                     .tray()
                     .begin(TrayTaskKind::Tool, "load_skill", "skill", sname);
                 dock.refresh_force();
-                let res = skills::load_skill_body(rt.skills, sname, tool_max_chars);
+                let res = skills::load_skill_body_in_workspace(
+                    Some(workspace),
+                    rt.skills,
+                    sname,
+                    tool_max_chars,
+                );
                 let sum = match &res {
                     Ok((s, _)) => s.clone(),
                     Err(e) => format!("error: {e}"),
@@ -3683,7 +4065,19 @@ async fn run_agent_turn(
             } else if tc.name == "invoke_subagent" {
                 match parse_invoke_subagent_specs(&parsed_args) {
                     Ok(specs) => {
+                        if subagent_specs_need_write_approval(
+                            &specs,
+                            rt.subagent_defs,
+                            mode,
+                            *auto_yes,
+                        ) && let Some((stop_flag, handle)) = tool_guard.take()
+                        {
+                            stop_flag.store(true, Ordering::Relaxed);
+                            let _ = handle.join();
+                        }
                         let count = specs.len();
+                        let approver =
+                            make_subagent_approver(workspace.to_path_buf(), rt.is_interactive);
                         let outcomes = subagents::run_subagents_parallel(
                             specs,
                             rt.subagent_defs,
@@ -3700,6 +4094,9 @@ async fn run_agent_turn(
                             &tool_cancel,
                             tool_max_chars,
                             smart_filter,
+                            Some(Arc::clone(mcp)),
+                            Some(Arc::clone(&rt.tasks)),
+                            approver,
                         )
                         .await;
                         dock.refresh_force();
@@ -3707,6 +4104,149 @@ async fn run_agent_turn(
                     }
                     Err(e) => Err(e),
                 }
+            } else if tc.name == "web_fetch" {
+                let url = parsed_args
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let to = parsed_args
+                    .get("timeout_secs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(20);
+                let tg = dock
+                    .tray()
+                    .begin(TrayTaskKind::Tool, "web_fetch", "web", url);
+                dock.refresh_force();
+                let res = web::web_fetch(url, tool_max_chars, to).await;
+                tg.finish(
+                    res.as_ref()
+                        .map(|(s, _)| s.clone())
+                        .unwrap_or_else(|e| format!("error: {e}")),
+                    0,
+                );
+                dock.refresh_force();
+                res
+            } else if tc.name == "search_web" {
+                let q = parsed_args
+                    .get("query")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let lim = parsed_args
+                    .get("max_results")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(8) as usize;
+                let tg = dock
+                    .tray()
+                    .begin(TrayTaskKind::Tool, "search_web", "web", q);
+                dock.refresh_force();
+                let res = web::search_web(q, lim).await;
+                tg.finish(
+                    res.as_ref()
+                        .map(|(s, _)| s.clone())
+                        .unwrap_or_else(|e| format!("error: {e}")),
+                    0,
+                );
+                dock.refresh_force();
+                res
+            } else if tc.name == "todo_read" {
+                rt.tasks
+                    .lock()
+                    .map(|g| g.format_report())
+                    .map_err(|_| "task list lock poisoned".to_string())
+            } else if tc.name == "todo_write" {
+                let raw_items = parsed_args
+                    .get("tasks")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let merge = parsed_args
+                    .get("merge")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                rt.tasks
+                    .lock()
+                    .map_err(|_| "task list lock poisoned".to_string())
+                    .and_then(|mut g| g.apply_update(&raw_items, merge, Some("main")))
+            } else if tc.name == "ask_user" {
+                if let Some((stop_flag, handle)) = tool_guard.take() {
+                    stop_flag.store(true, Ordering::Relaxed);
+                    let _ = handle.join();
+                }
+                dock.set_awaiting_approval("ask_user");
+                run_ask_user_prompt(&parsed_args, rt.is_interactive)
+            } else if tc.name == "read_image" {
+                let rel = parsed_args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let tg = dock
+                    .tray()
+                    .begin(TrayTaskKind::Tool, "read_image", "img", rel);
+                dock.refresh_force();
+                let res = tools::load_workspace_image(workspace, rel).map(|(s, o, uri)| {
+                    step_image_attachments.push((rel.to_string(), uri));
+                    (s, o)
+                });
+                tg.finish(
+                    res.as_ref()
+                        .map(|(s, _)| s.clone())
+                        .unwrap_or_else(|e| format!("error: {e}")),
+                    0,
+                );
+                dock.refresh_force();
+                res
+            } else if tc.name == "manage_process" {
+                let action = parsed_args
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let pid_str = parsed_args
+                    .get("process_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let tg = dock.tray().begin(
+                    TrayTaskKind::Tool,
+                    "manage_process",
+                    "proc",
+                    format!("{action} {pid_str}").trim(),
+                );
+                dock.refresh_force();
+                let res = match rt.processes.lock() {
+                    Ok(mut pm) => match action {
+                        "list" => Ok(pm.list()),
+                        "read" => {
+                            let wait_ms = parsed_args
+                                .get("wait_ms")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
+                            let from_start = parsed_args
+                                .get("from_start")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            pm.read(pid_str, wait_ms, from_start, tool_max_chars)
+                        }
+                        "write" => {
+                            let input = parsed_args
+                                .get("input")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            pm.write_stdin(pid_str, input)
+                        }
+                        "stop" => pm.stop(pid_str),
+                        other => Err(format!(
+                            "unknown manage_process action `{other}` (use list|read|write|stop)"
+                        )),
+                    },
+                    Err(_) => Err("process manager lock poisoned".to_string()),
+                };
+                tg.finish(
+                    res.as_ref()
+                        .map(|(s, _)| s.clone())
+                        .unwrap_or_else(|e| format!("error: {e}")),
+                    0,
+                );
+                dock.refresh_force();
+                res
             } else if tc.name == "search_history" {
                 let q = parsed_args
                     .get("query")
@@ -3783,14 +4323,17 @@ async fn run_agent_turn(
                     }
                     Err(e) => Err(e),
                 }
-            } else if mcp.has_tool(&tc.name) {
+            } else if is_mcp_tool {
                 let tg =
                     dock.tray()
                         .begin(TrayTaskKind::Tool, tc.name.clone(), "mcp", &tc.arguments);
                 dock.refresh_force();
-                let res = mcp
-                    .call_tool(&tc.name, &parsed_args)
-                    .map(|out| ("mcp ok".to_string(), out));
+                let res = match mcp.lock() {
+                    Ok(mut guard) => guard
+                        .call_tool(&tc.name, &parsed_args)
+                        .map(|out| ("mcp ok".to_string(), out)),
+                    Err(_) => Err("MCP manager lock poisoned".to_string()),
+                };
                 tg.finish(
                     res.as_ref()
                         .map(|(s, _)| s.clone())
@@ -3804,30 +4347,52 @@ async fn run_agent_turn(
                     .get("command")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let short_cmd: String = cmd_str.chars().take(60).collect();
-                let tray = dock.tray();
-                let tg = tray.begin(TrayTaskKind::Command, "cmd", "bash", short_cmd);
-                let (pid_stop, pid_handle) =
-                    spawn_pid_badge_watcher(active_cmd.clone(), tray, tg.id());
-                dock.refresh_force();
-                let res = tools::execute_tool_with_opts(
-                    workspace,
-                    &tc.name,
-                    &parsed_args,
-                    Some(active_cmd),
-                    tool_max_chars,
-                    smart_filter,
-                );
-                pid_stop.store(true, Ordering::Relaxed);
-                let _ = pid_handle.join();
-                tg.finish(
-                    res.as_ref()
-                        .map(|(s, _)| s.clone())
-                        .unwrap_or_else(|e| format!("error: {e}")),
-                    0,
-                );
-                dock.refresh_force();
-                res
+                let is_bg = parsed_args
+                    .get("background")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if is_bg {
+                    let cwd_res = match parsed_args
+                        .get("cwd")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(rel_cwd) => tools::resolve_sandboxed(workspace, rel_cwd),
+                        None => Ok(workspace.to_path_buf()),
+                    };
+                    cwd_res.and_then(|cwd_dir| {
+                        rt.processes
+                            .lock()
+                            .map_err(|_| "process manager lock poisoned".to_string())
+                            .and_then(|mut pm| pm.start(&cwd_dir, cmd_str))
+                    })
+                } else {
+                    let short_cmd: String = cmd_str.chars().take(60).collect();
+                    let tray = dock.tray();
+                    let tg = tray.begin(TrayTaskKind::Command, "cmd", "bash", short_cmd);
+                    let (pid_stop, pid_handle) =
+                        spawn_pid_badge_watcher(active_cmd.clone(), tray, tg.id());
+                    dock.refresh_force();
+                    let res = tools::execute_tool_with_opts(
+                        workspace,
+                        &tc.name,
+                        &parsed_args,
+                        Some(active_cmd),
+                        tool_max_chars,
+                        smart_filter,
+                    );
+                    pid_stop.store(true, Ordering::Relaxed);
+                    let _ = pid_handle.join();
+                    tg.finish(
+                        res.as_ref()
+                            .map(|(s, _)| s.clone())
+                            .unwrap_or_else(|e| format!("error: {e}")),
+                        0,
+                    );
+                    dock.refresh_force();
+                    res
+                }
             } else {
                 let hint = parsed_args
                     .get("path")
@@ -3943,6 +4508,26 @@ async fn run_agent_turn(
         if cancelled_tools {
             finished_normally = true;
             break 'steps;
+        }
+
+        // Attach any images loaded via `read_image` as a multimodal user turn right after tool responses.
+        if !step_image_attachments.is_empty() {
+            let names: Vec<&str> = step_image_attachments
+                .iter()
+                .map(|(p, _)| p.as_str())
+                .collect();
+            let mut parts = vec![serde_json::json!({
+                "type": "text",
+                "text": format!("[Attached workspace image(s) from read_image: {}]", names.join(", "))
+            })];
+            for (_, uri) in step_image_attachments.drain(..) {
+                parts.push(serde_json::json!({
+                    "type": "image_url",
+                    "image_url": {"url": uri}
+                }));
+            }
+            let img_msg = serde_json::json!({"role": "user", "content": parts});
+            messages.push(img_msg);
         }
 
         // Inject any Alt-M live steering messages right after the tool step so the model works them in!

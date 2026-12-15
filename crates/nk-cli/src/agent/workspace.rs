@@ -16,9 +16,12 @@ const MAX_RULES_TOTAL_CHARS: usize = 12_000;
 const RULE_CANDIDATES: &[&str] = &[
     "AGENTS.md",
     "CLAUDE.md",
+    "GEMINI.md",
     ".nk/AGENTS.md",
     ".nk/instructions.md",
     ".nk/rules.md",
+    ".agents/AGENTS.md",
+    ".gemini/GEMINI.md",
 ];
 
 #[derive(Debug, Clone, Default)]

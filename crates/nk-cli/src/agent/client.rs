@@ -31,7 +31,10 @@ impl ToolCallDelta {
     /// (such as Gemini `extra_content.google.thought_signature` & LiteLLM `provider_specific_fields`).
     pub fn to_openai_json(&self) -> serde_json::Value {
         let mut func_obj = self.function_extra_fields.clone();
-        func_obj.insert("name".to_string(), serde_json::Value::String(self.name.clone()));
+        func_obj.insert(
+            "name".to_string(),
+            serde_json::Value::String(self.name.clone()),
+        );
         func_obj.insert(
             "arguments".to_string(),
             serde_json::Value::String(self.arguments.clone()),
@@ -117,8 +120,16 @@ impl NkClient {
         let ca_path = provider
             .ca_cert_path
             .clone()
-            .or_else(|| std::env::var("SSL_CERT_FILE").ok().filter(|s| !s.trim().is_empty()))
-            .or_else(|| std::env::var("REQUESTS_CA_BUNDLE").ok().filter(|s| !s.trim().is_empty()));
+            .or_else(|| {
+                std::env::var("SSL_CERT_FILE")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                std::env::var("REQUESTS_CA_BUNDLE")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
         if let Some(ref pem_path) = ca_path {
             let p = Path::new(pem_path);
             if p.is_file() {
@@ -130,7 +141,9 @@ impl NkClient {
                     builder = builder.add_root_certificate(cert);
                 }
             } else if provider.ca_cert_path.is_some() {
-                return Err(format!("configured ca_cert_path `{pem_path}` does not exist"));
+                return Err(format!(
+                    "configured ca_cert_path `{pem_path}` does not exist"
+                ));
             }
         }
 
@@ -315,7 +328,11 @@ impl NkClient {
         resp.json().await.map_err(|e| e.to_string())
     }
 
-    pub async fn post_json(&self, path: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
+    pub async fn post_json(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
         let url = self.provider.endpoint_url(path, None);
         let headers = self.resolve_auth_headers(false)?;
         let resp = self
@@ -334,7 +351,11 @@ impl NkClient {
         resp.json().await.map_err(|e| e.to_string())
     }
 
-    pub async fn delete_json(&self, path: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
+    pub async fn delete_json(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
         let url = self.provider.endpoint_url(path, None);
         let headers = self.resolve_auth_headers(false)?;
         let resp = self
@@ -359,7 +380,9 @@ impl NkClient {
         let resp_res = self.http.get(&url).headers(headers).send().await;
         let resp = match resp_res {
             Ok(mut r) => {
-                if r.status() == reqwest::StatusCode::UNAUTHORIZED && self.provider.auth_cmd.is_some() {
+                if r.status() == reqwest::StatusCode::UNAUTHORIZED
+                    && self.provider.auth_cmd.is_some()
+                {
                     self.invalidate_auth_cache();
                     let headers2 = self.resolve_auth_headers(true)?;
                     r = self
@@ -443,7 +466,12 @@ impl NkClient {
             && let Some(eff) = reasoning_effort
             && !eff.is_empty()
         {
-            payload["reasoning_effort"] = serde_json::Value::String(eff.to_string());
+            let wire_eff = if !self.is_local_nulkast() && eff.eq_ignore_ascii_case("off") {
+                "none"
+            } else {
+                eff
+            };
+            payload["reasoning_effort"] = serde_json::Value::String(wire_eff.to_string());
         }
 
         let url = self
@@ -646,7 +674,9 @@ impl NkClient {
                             let tok_s = st.get("tok_s").and_then(|v| v.as_f64()).unwrap_or(0.0);
                             let msg = if total > 0 && done >= total {
                                 if tok_s > 0.5 {
-                                    format!("Thinking / generating... (prompt {total} tok · {tok_s:.0} tok/s)")
+                                    format!(
+                                        "Thinking / generating... (prompt {total} tok · {tok_s:.0} tok/s)"
+                                    )
                                 } else {
                                     format!("Thinking / generating... (prompt {total} tok)")
                                 }
@@ -654,7 +684,9 @@ impl NkClient {
                                 format!("Reading prompt (0/{total} tok)...")
                             } else if let Some(pct) = (done * 100).checked_div(total) {
                                 if tok_s > 0.5 {
-                                    format!("Reading prompt {done}/{total} tok ({pct}% · {tok_s:.0} tok/s)")
+                                    format!(
+                                        "Reading prompt {done}/{total} tok ({pct}% · {tok_s:.0} tok/s)"
+                                    )
                                 } else {
                                     format!("Reading prompt {done}/{total} tok ({pct}%)")
                                 }
@@ -665,7 +697,11 @@ impl NkClient {
                         }
                         "tool_call" => {
                             let toks = st.get("tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                            if let Some(t) = st.get("tool").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                            if let Some(t) = st
+                                .get("tool")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                            {
                                 let msg = format!("tool-call:{t} ({toks} tok)");
                                 on_status(&msg);
                             } else {
@@ -749,8 +785,14 @@ impl NkClient {
             }
         }
 
-        let tool_calls: Vec<ToolCallDelta> = tc_map.into_iter().filter(|t| !t.name.is_empty()).collect();
-        if !cancelled && !saw_done && tool_calls.is_empty() && perf.is_none() && finish_reason.is_none() {
+        let tool_calls: Vec<ToolCallDelta> =
+            tc_map.into_iter().filter(|t| !t.name.is_empty()).collect();
+        if !cancelled
+            && !saw_done
+            && tool_calls.is_empty()
+            && perf.is_none()
+            && finish_reason.is_none()
+        {
             let stage = if content.is_empty() {
                 "before responding"
             } else {
@@ -813,7 +855,10 @@ fn apply_choice_delta(
     let Some(delta) = choice0.get("delta").or_else(|| choice0.get("message")) else {
         return;
     };
-    if let Some(rc) = delta.get("reasoning_content").and_then(|v| v.as_str())
+    if let Some(rc) = delta
+        .get("reasoning_content")
+        .or_else(|| delta.get("reasoning"))
+        .and_then(|v| v.as_str())
         && !rc.is_empty()
     {
         reasoning_content.push_str(rc);
@@ -829,14 +874,24 @@ fn apply_choice_delta(
         merge_extra_object(
             msg_extra,
             delta_obj,
-            &["role", "content", "reasoning_content", "tool_calls", "refusal"],
+            &[
+                "role",
+                "content",
+                "reasoning_content",
+                "tool_calls",
+                "refusal",
+            ],
         );
     }
     if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
         for tc in tcs {
             let idx = if let Some(explicit) = tc.get("index").and_then(|v| v.as_u64()) {
                 explicit as usize
-            } else if let Some(new_id) = tc.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            } else if let Some(new_id) = tc
+                .get("id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
                 if let Some(pos) = tc_map.iter().position(|existing| existing.id == new_id) {
                     pos
                 } else {
@@ -942,7 +997,10 @@ fn has_non_empty_content(msg: &serde_json::Value) -> bool {
 fn messages_need_sanitizing(messages: &[serde_json::Value]) -> bool {
     let mut idx = 0usize;
     while idx < messages.len() {
-        let role = messages[idx].get("role").and_then(|v| v.as_str()).unwrap_or("");
+        let role = messages[idx]
+            .get("role")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         match role {
             "tool" => return true, // Orphaned tool outside an assistant(tool_calls) group
             "assistant" => {
@@ -964,10 +1022,9 @@ fn messages_need_sanitizing(messages: &[serde_json::Value]) -> bool {
                         let Some(tc_id) = tc.get("id").and_then(|v| v.as_str()) else {
                             return true;
                         };
-                        if !tool_slice
-                            .iter()
-                            .any(|tm| tm.get("tool_call_id").and_then(|v| v.as_str()) == Some(tc_id))
-                        {
+                        if !tool_slice.iter().any(|tm| {
+                            tm.get("tool_call_id").and_then(|v| v.as_str()) == Some(tc_id)
+                        }) {
                             return true;
                         }
                     }
@@ -1038,10 +1095,9 @@ fn sanitize_messages_for_request<'a>(
                                 .pointer("/function/name")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("tool");
-                            if let Some(found) = tool_slice
-                                .iter()
-                                .find(|tm| tm.get("tool_call_id").and_then(|v| v.as_str()) == Some(tc_id))
-                            {
+                            if let Some(found) = tool_slice.iter().find(|tm| {
+                                tm.get("tool_call_id").and_then(|v| v.as_str()) == Some(tc_id)
+                            }) {
                                 out.push(found.clone());
                             } else {
                                 out.push(serde_json::json!({
@@ -1129,8 +1185,24 @@ mod tests {
             },
             "finish_reason": "tool_calls"
         });
-        apply_choice_delta(&c1, &mut content, &mut reasoning, &mut batch, &mut tcs, &mut msg_extra, &mut finish);
-        apply_choice_delta(&c2, &mut content, &mut reasoning, &mut batch, &mut tcs, &mut msg_extra, &mut finish);
+        apply_choice_delta(
+            &c1,
+            &mut content,
+            &mut reasoning,
+            &mut batch,
+            &mut tcs,
+            &mut msg_extra,
+            &mut finish,
+        );
+        apply_choice_delta(
+            &c2,
+            &mut content,
+            &mut reasoning,
+            &mut batch,
+            &mut tcs,
+            &mut msg_extra,
+            &mut finish,
+        );
 
         assert_eq!(tcs.len(), 1);
         assert_eq!(tcs[0].id, "call_gem_1");
@@ -1139,15 +1211,22 @@ mod tests {
 
         let replayed = tcs[0].to_openai_json();
         assert_eq!(
-            replayed.pointer("/extra_content/google/thought_signature").and_then(|v| v.as_str()),
+            replayed
+                .pointer("/extra_content/google/thought_signature")
+                .and_then(|v| v.as_str()),
             Some("sig-gemini-neon-999")
         );
         assert_eq!(
-            replayed.pointer("/provider_specific_fields/thought_signature").and_then(|v| v.as_str()),
+            replayed
+                .pointer("/provider_specific_fields/thought_signature")
+                .and_then(|v| v.as_str()),
             Some("sig-gemini-neon-999")
         );
         assert_eq!(
-            msg_extra.get("provider_specific_fields").and_then(|v| v.get("thought_signature")).and_then(|v| v.as_str()),
+            msg_extra
+                .get("provider_specific_fields")
+                .and_then(|v| v.get("thought_signature"))
+                .and_then(|v| v.as_str()),
             Some("msg-sig-1")
         );
         assert_eq!(finish.as_deref(), Some("tool_calls"));
@@ -1172,7 +1251,10 @@ mod tests {
             serde_json::json!({"role": "tool", "tool_call_id": "c1", "name": "list_dir", "content": "a.rs"}),
         ];
         let s_valid = sanitize_messages_for_request(&valid);
-        assert!(matches!(s_valid, std::borrow::Cow::Borrowed(_)), "valid history must take zero-copy fast path");
+        assert!(
+            matches!(s_valid, std::borrow::Cow::Borrowed(_)),
+            "valid history must take zero-copy fast path"
+        );
         assert_eq!(s_valid.as_ref(), valid.as_slice());
 
         // 2. History ending with a model (`assistant`) turn gets a trailing `user` turn so Gemini never 400s.
@@ -1182,7 +1264,13 @@ mod tests {
             serde_json::json!({"role": "assistant", "content": "Understood."}),
         ];
         let fixed = sanitize_messages_for_request(&trailing_model);
-        assert_eq!(fixed.last().and_then(|m| m.get("role")).and_then(|v| v.as_str()), Some("user"));
+        assert_eq!(
+            fixed
+                .last()
+                .and_then(|m| m.get("role"))
+                .and_then(|v| v.as_str()),
+            Some("user")
+        );
 
         // 3. Partial tool burst (only 1 of 2 tool_call_ids recorded) synthesizes the missing tool response 1-to-1.
         let partial = vec![

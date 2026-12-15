@@ -8,7 +8,17 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::config::nk_home_dir;
+use super::config::{nk_home_dir, user_home_dir};
+
+fn expand_tilde(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Some(home) = user_home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(trimmed)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkillScope {
@@ -98,13 +108,15 @@ pub fn parse_frontmatter(raw: &str) -> (Vec<(String, String)>, &str) {
     (pairs, body.trim_start_matches(['\r', '\n']))
 }
 
-/// Discover skills across workspace (`.nk/skills`, `.agents/skills`, walking up to git root)
-/// and global (`~/.nk/skills` + optional `extra_dirs`). Higher-priority workspace skills win on name collisions.
+/// Discover skills across workspace (`.nk/skills`, `.agents/skills`, `.claude/skills`,
+/// `.gemini/skills`, walking up to git root) and global (`~/.nk/skills`, `~/.agents/skills`,
+/// `~/.claude/skills`, `~/.gemini/skills`, `~/.gemini/antigravity/skills` + optional `extra_dirs`).
+/// Higher-priority workspace skills win on name collisions.
 pub fn discover_skills(workspace: &Path, extra_dirs: &[String]) -> Vec<SkillMeta> {
     let mut roots: Vec<(PathBuf, SkillScope)> = Vec::new();
 
-    // Walk from `workspace` up to repository root (`.git`) so running `nk` inside `crates/nk-cli`
-    // still discovers repo-root `.nk/skills` and `.agents/skills`!
+    // Walk from `workspace` up to repository root (`.git`) so running `nk` inside a subdirectory
+    // still discovers repo-root skills!
     let mut cur_opt = workspace
         .canonicalize()
         .ok()
@@ -113,6 +125,8 @@ pub fn discover_skills(workspace: &Path, extra_dirs: &[String]) -> Vec<SkillMeta
     while let Some(cur) = cur_opt {
         roots.push((cur.join(".nk").join("skills"), SkillScope::Workspace));
         roots.push((cur.join(".agents").join("skills"), SkillScope::Workspace));
+        roots.push((cur.join(".claude").join("skills"), SkillScope::Workspace));
+        roots.push((cur.join(".gemini").join("skills"), SkillScope::Workspace));
         if cur.join(".git").exists() || depth >= 6 {
             break;
         }
@@ -121,10 +135,22 @@ pub fn discover_skills(workspace: &Path, extra_dirs: &[String]) -> Vec<SkillMeta
     }
 
     roots.push((nk_home_dir().join("skills"), SkillScope::Global));
+    if let Some(home) = user_home_dir() {
+        roots.push((home.join(".agents").join("skills"), SkillScope::Global));
+        roots.push((home.join(".claude").join("skills"), SkillScope::Global));
+        roots.push((home.join(".gemini").join("skills"), SkillScope::Global));
+        roots.push((
+            home.join(".gemini").join("config").join("skills"),
+            SkillScope::Global,
+        ));
+        roots.push((
+            home.join(".gemini").join("antigravity").join("skills"),
+            SkillScope::Global,
+        ));
+    }
     for extra in extra_dirs {
-        let p = PathBuf::from(extra.trim());
         if !extra.trim().is_empty() {
-            roots.push((p, SkillScope::Global));
+            roots.push((expand_tilde(extra), SkillScope::Global));
         }
     }
 
@@ -201,49 +227,93 @@ pub fn format_skills_index(skills: &[SkillMeta]) -> String {
     if skills.is_empty() {
         return String::new();
     }
-    let mut lines = Vec::with_capacity(skills.len() + 2);
+    const MAX_INDEXED: usize = 96;
+    let mut lines = Vec::with_capacity(skills.len().min(MAX_INDEXED) + 3);
     lines.push(
-        "<available_skills note=\"Progressive disclosure: call `load_skill(name)` ONLY when a skill directly matches the task\">"
+        "<available_skills note=\"Progressive disclosure: call `load_skill(name)` ONLY when a skill directly matches the task (also accepts a direct SKILL.md path)\">"
             .to_string(),
     );
-    for s in skills.iter().take(32) {
+    for s in skills.iter().take(MAX_INDEXED) {
         lines.push(format!("- {}: {}", s.name, s.description));
+    }
+    if skills.len() > MAX_INDEXED {
+        lines.push(format!(
+            "- ... (+{} more skill(s) available; pass exact name or SKILL.md path to `load_skill`)",
+            skills.len() - MAX_INDEXED
+        ));
     }
     lines.push("</available_skills>".to_string());
     lines.join("\n")
 }
 
 /// Load full `SKILL.md` instructions + list any bundled `scripts/` or `references/` assets on demand.
+#[allow(dead_code)]
 pub fn load_skill_body(
     skills: &[SkillMeta],
     requested_name: &str,
     max_chars: usize,
 ) -> Result<(String, String), String> {
-    let needle = requested_name.trim().to_ascii_lowercase();
+    load_skill_body_in_workspace(None, skills, requested_name, max_chars)
+}
+
+/// Like `load_skill_body`, but also resolves a direct relative/tilde path to a `SKILL.md` file
+/// or directory containing `SKILL.md` when the skill wasn't in the startup catalog.
+pub fn load_skill_body_in_workspace(
+    workspace: Option<&Path>,
+    skills: &[SkillMeta],
+    requested_name: &str,
+    max_chars: usize,
+) -> Result<(String, String), String> {
+    let trimmed = requested_name.trim();
+    let needle = trimmed.to_ascii_lowercase();
     if needle.is_empty() {
         return Err("missing skill `name`".into());
     }
-    let found = skills
+
+    let direct_path = resolve_direct_skill_path(workspace, trimmed);
+    let (found_name, md_path) = if let Some(found) = skills
         .iter()
         .find(|s| s.name.to_ascii_lowercase() == needle)
         .or_else(|| {
             skills
                 .iter()
                 .find(|s| s.name.to_ascii_lowercase().contains(&needle))
-        })
-        .ok_or_else(|| {
-            let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
-            format!(
-                "skill `{requested_name}` not found (available: {})",
-                if names.is_empty() {
-                    "none".to_string()
-                } else {
-                    names.join(", ")
-                }
-            )
-        })?;
+        }) {
+        (found.name.clone(), found.path.clone())
+    } else if let Some(p) = direct_path {
+        let raw_peek = fs::read_to_string(&p).unwrap_or_default();
+        let (fm, _) = parse_frontmatter(&raw_peek);
+        let fallback = p
+            .parent()
+            .and_then(|d| d.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("skill")
+            .to_string();
+        let name = fm
+            .iter()
+            .find(|(k, _)| k == "name")
+            .map(|(_, v)| v.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback);
+        (name, p)
+    } else {
+        let names: Vec<&str> = skills.iter().take(48).map(|s| s.name.as_str()).collect();
+        return Err(format!(
+            "skill `{requested_name}` not found (available: {}{}; or pass a path to SKILL.md)",
+            if names.is_empty() {
+                "none".to_string()
+            } else {
+                names.join(", ")
+            },
+            if skills.len() > 48 {
+                format!(", ... +{} more", skills.len() - 48)
+            } else {
+                String::new()
+            }
+        ));
+    };
 
-    let raw = fs::read_to_string(&found.path).map_err(|e| e.to_string())?;
+    let raw = fs::read_to_string(&md_path).map_err(|e| e.to_string())?;
     let (_, body) = parse_frontmatter(&raw);
     let cap = max_chars.clamp(1200, 24_000);
     let clipped: String = if body.chars().count() > cap {
@@ -254,7 +324,7 @@ pub fn load_skill_body(
     };
 
     let mut extras = Vec::new();
-    if let Some(skill_dir) = found.path.parent() {
+    if let Some(skill_dir) = md_path.parent() {
         for sub in ["scripts", "references"] {
             let sd = skill_dir.join(sub);
             if let Ok(rd) = fs::read_dir(&sd) {
@@ -272,12 +342,36 @@ pub fn load_skill_body(
 
     let full = format!(
         "<skill name=\"{}\" path=\"{}\">\n{}{}\n</skill>",
-        found.name,
-        found.path.display(),
+        found_name,
+        md_path.display(),
         clipped.trim(),
         extra_block
     );
-    Ok((format!("{} (~{} tok)", found.name, full.len() / 3), full))
+    Ok((format!("{} (~{} tok)", found_name, full.len() / 3), full))
+}
+
+fn resolve_direct_skill_path(workspace: Option<&Path>, raw: &str) -> Option<PathBuf> {
+    if !(raw.contains('/') || raw.contains('\\') || raw.ends_with(".md")) {
+        return None;
+    }
+    let expanded = expand_tilde(raw);
+    let candidate = if expanded.is_absolute() {
+        expanded
+    } else if let Some(ws) = workspace {
+        ws.join(expanded)
+    } else {
+        expanded
+    };
+    if candidate.is_file() {
+        return Some(candidate);
+    }
+    if candidate.is_dir() {
+        let md = candidate.join("SKILL.md");
+        if md.is_file() {
+            return Some(md);
+        }
+    }
+    None
 }
 
 /// Scaffold `.nk/skills/<name>/SKILL.md` when the user runs `/skill new <name> [description]`.
@@ -347,10 +441,13 @@ mod tests {
         .unwrap();
 
         let skills = discover_skills(&dir, &[]);
-        assert_eq!(skills.len(), 1);
-        assert_eq!(skills[0].name, "cuda-opt");
+        let cuda = skills
+            .iter()
+            .find(|s| s.name == "cuda-opt")
+            .expect("should discover workspace cuda-opt skill");
+        assert_eq!(cuda.scope, SkillScope::Workspace);
         assert_eq!(
-            skills[0].description,
+            cuda.description,
             "Optimize Blackwell sm_120 warp reductions."
         );
 
@@ -364,6 +461,11 @@ mod tests {
         let (_, loaded) = load_skill_body(&skills, "cuda-opt", 6000).unwrap();
         assert!(loaded.contains("__shfl_down_sync"));
         assert!(loaded.contains("check.py"));
+
+        // Direct path loading even when catalog is empty
+        let (_, direct) =
+            load_skill_body_in_workspace(Some(&dir), &[], ".agents/skills/cuda-opt", 6000).unwrap();
+        assert!(direct.contains("__shfl_down_sync"));
 
         let created = scaffold_skill(&dir, "my-runbook", Some("Deploy check")).unwrap();
         assert!(created.is_file());

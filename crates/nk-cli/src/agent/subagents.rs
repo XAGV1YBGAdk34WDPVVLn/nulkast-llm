@@ -13,8 +13,8 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 static TOTAL_CHILD_TOKENS: AtomicUsize = AtomicUsize::new(0);
 
@@ -25,11 +25,28 @@ pub fn total_isolated_child_tokens() -> usize {
 }
 
 use super::client::NkClient;
-use super::config::{self, AgentConfig, nk_home_dir};
+use super::config::{self, AgentConfig, nk_home_dir, user_home_dir};
 use super::dock::{TaskTray, TrayTaskKind};
+use super::mcp::McpManager;
 use super::session::{self, strip_think_blocks};
-use super::skills::{SkillMeta, load_skill_body, parse_frontmatter};
+use super::skills::{SkillMeta, load_skill_body_in_workspace, parse_frontmatter};
+use super::tasks::TaskList;
 use super::tools;
+use super::web;
+
+/// Callback invoked when a write-capable subagent attempts a mutating tool while `auto_yes` is off.
+/// Arguments: `(subagent_role, tool_name, parsed_args) -> approved`.
+pub type SubagentApprover = Arc<dyn Fn(&str, &str, &serde_json::Value) -> bool + Send + Sync>;
+
+fn expand_tilde(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Some(home) = user_home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(trimmed)
+}
 
 #[derive(Debug, Clone)]
 pub struct SubagentDef {
@@ -99,20 +116,33 @@ pub fn builtin_subagents() -> Vec<SubagentDef> {
     ]
 }
 
-/// Discover custom `.md` subagent definitions from `.nk/agents/*.md`, `.agents/agents/*.md`
-/// (walking up to repo root), and `~/.nk/agents/*.md`, merged ahead of built-in defaults.
-pub fn discover_subagents(workspace: &Path) -> Vec<SubagentDef> {
-    let mut dirs: Vec<(PathBuf, &'static str)> = Vec::new();
+/// Discover custom `.md` subagent definitions from workspace (`.nk/agents`, `.agents/agents`,
+/// `.claude/agents`, `.gemini/agents` walking up to repo root), global (`~/.nk/agents`,
+/// `~/.agents/agents`, `~/.claude/agents`, `~/.gemini/agents`, `~/.gemini/config/agents`,
+/// `~/.gemini/antigravity/agents`), and configured `extra_dirs`, merged ahead of built-in defaults.
+pub fn discover_subagents(workspace: &Path, extra_dirs: &[String]) -> Vec<SubagentDef> {
+    let mut dirs: Vec<(PathBuf, String)> = Vec::new();
     let mut cur_opt = workspace
         .canonicalize()
         .ok()
         .or_else(|| Some(workspace.to_path_buf()));
     let mut depth = 0usize;
     while let Some(cur) = cur_opt {
-        dirs.push((cur.join(".nk").join("agents"), "workspace:.nk/agents"));
+        dirs.push((
+            cur.join(".nk").join("agents"),
+            "workspace:.nk/agents".into(),
+        ));
         dirs.push((
             cur.join(".agents").join("agents"),
-            "workspace:.agents/agents",
+            "workspace:.agents/agents".into(),
+        ));
+        dirs.push((
+            cur.join(".claude").join("agents"),
+            "workspace:.claude/agents".into(),
+        ));
+        dirs.push((
+            cur.join(".gemini").join("agents"),
+            "workspace:.gemini/agents".into(),
         ));
         if cur.join(".git").exists() || depth >= 6 {
             break;
@@ -120,7 +150,35 @@ pub fn discover_subagents(workspace: &Path) -> Vec<SubagentDef> {
         cur_opt = cur.parent().map(Path::to_path_buf);
         depth += 1;
     }
-    dirs.push((nk_home_dir().join("agents"), "global:~/.nk/agents"));
+    dirs.push((nk_home_dir().join("agents"), "global:~/.nk/agents".into()));
+    if let Some(home) = user_home_dir() {
+        dirs.push((
+            home.join(".agents").join("agents"),
+            "global:~/.agents/agents".into(),
+        ));
+        dirs.push((
+            home.join(".claude").join("agents"),
+            "global:~/.claude/agents".into(),
+        ));
+        dirs.push((
+            home.join(".gemini").join("agents"),
+            "global:~/.gemini/agents".into(),
+        ));
+        dirs.push((
+            home.join(".gemini").join("config").join("agents"),
+            "global:~/.gemini/config/agents".into(),
+        ));
+        dirs.push((
+            home.join(".gemini").join("antigravity").join("agents"),
+            "global:~/.gemini/antigravity/agents".into(),
+        ));
+    }
+    for extra in extra_dirs {
+        let trimmed = extra.trim();
+        if !trimmed.is_empty() {
+            dirs.push((expand_tilde(trimmed), format!("extra:{trimmed}")));
+        }
+    }
 
     let mut seen_canon = BTreeSet::new();
     let mut seen_names = BTreeSet::new();
@@ -212,7 +270,7 @@ pub fn discover_subagents(workspace: &Path) -> Vec<SubagentDef> {
 pub fn invoke_subagent_tool_schema(defs: &[SubagentDef]) -> serde_json::Value {
     let roles_summary: String = defs
         .iter()
-        .take(12)
+        .take(24)
         .map(|d| {
             let rw = if d.read_only { "ro" } else { "rw" };
             let m = d
@@ -249,7 +307,7 @@ pub fn invoke_subagent_tool_schema(defs: &[SubagentDef]) -> serde_json::Value {
                     },
                     "tasks": {
                         "type": "array",
-                        "description": "Optional batch of parallel subagents to run concurrently (up to 4).",
+                        "description": "Optional batch of parallel subagents to run concurrently (up to 6).",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -328,8 +386,13 @@ fn short_badge(provider: &str, model: &str) -> String {
     }
 }
 
-fn subagent_tool_schemas(allow_writes: bool, has_skills: bool) -> Vec<serde_json::Value> {
-    // Subagents get workspace exploration tools (excluding recursive `invoke_subagent` / session `read_turn`)
+fn subagent_tool_schemas(
+    allow_writes: bool,
+    mcp_schemas: &[serde_json::Value],
+) -> Vec<serde_json::Value> {
+    // Subagents get workspace, web, todo, skill, and MCP tools (excluding recursive
+    // `invoke_subagent`, session `search_history`/`read_turn`, interactive `ask_user`, and
+    // long-lived `manage_process` background daemons).
     let mut list: Vec<serde_json::Value> = if allow_writes {
         tools::builtin_tool_schemas()
     } else {
@@ -341,24 +404,27 @@ fn subagent_tool_schemas(allow_writes: bool, has_skills: bool) -> Vec<serde_json
             .pointer("/function/name")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        !matches!(n, "search_history" | "read_turn" | "invoke_subagent")
+        !matches!(
+            n,
+            "search_history" | "read_turn" | "invoke_subagent" | "ask_user" | "manage_process"
+        )
     })
     .collect();
 
-    if has_skills {
-        list.push(serde_json::json!({
-            "type": "function",
-            "function": {
-                "name": "load_skill",
-                "description": "Load full instructions for a named workspace skill.",
-                "parameters": {
-                    "type": "object",
-                    "properties": { "name": { "type": "string" } },
-                    "required": ["name"]
-                }
+    list.push(serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "load_skill",
+            "description": "Load full instructions for a named skill or direct path to a SKILL.md file.",
+            "parameters": {
+                "type": "object",
+                "properties": { "name": { "type": "string" } },
+                "required": ["name"]
             }
-        }));
-    }
+        }
+    }));
+
+    list.extend(mcp_schemas.iter().cloned());
     list
 }
 
@@ -381,9 +447,19 @@ pub async fn run_subagents_parallel(
     cancel: &Arc<AtomicBool>,
     tool_max_chars: usize,
     smart_filter: bool,
+    mcp: Option<Arc<Mutex<McpManager>>>,
+    tasks: Option<Arc<Mutex<TaskList>>>,
+    approver: Option<SubagentApprover>,
 ) -> Vec<Result<SubagentRunOutcome, String>> {
     let max_parallel = specs.len().clamp(1, 6);
     let mut handles = Vec::with_capacity(max_parallel);
+    let mcp_schemas: Vec<serde_json::Value> = mcp
+        .as_ref()
+        .and_then(|m| m.lock().ok())
+        .map(|m| m.tool_schemas_for_budget(cfg.effective_lazy_mcp()))
+        .unwrap_or_default();
+    let cfg_max_steps = cfg.effective_subagent_max_steps();
+    let cfg_max_tokens = cfg.effective_subagent_max_tokens();
 
     for spec in specs.into_iter().take(6) {
         let role_req = if spec.role.trim().is_empty() {
@@ -448,12 +524,19 @@ pub async fn run_subagents_parallel(
         let tray_c = tray.clone();
         let cancel_c = Arc::clone(cancel);
         let skills_c = skills.to_vec();
-        let allow_writes = !def.read_only && parent_mode == "agent" && parent_auto_yes;
+        let mcp_c = mcp.clone();
+        let mcp_schemas_c = mcp_schemas.clone();
+        let tasks_c = tasks.clone();
+        let approver_c = approver.clone();
+        let can_attempt_writes =
+            !def.read_only && parent_mode == "agent" && (parent_auto_yes || approver_c.is_some());
         let econ_aggressive = cfg.effective_economy_mode() == "aggressive";
+        let max_steps = cfg_max_steps;
+        let max_tokens = cfg_max_tokens;
 
         handles.push(tokio::spawn(async move {
             let sub_badge_tag = format!("sub:{}", def.name);
-            let sub_tools = subagent_tool_schemas(allow_writes, !skills_c.is_empty());
+            let sub_tools = subagent_tool_schemas(can_attempt_writes, &mcp_schemas_c);
             let mut msgs = vec![
                 serde_json::json!({"role": "system", "content": def.system_prompt}),
                 serde_json::json!({"role": "user", "content": spec.prompt.clone()}),
@@ -463,7 +546,6 @@ pub async fn run_subagents_parallel(
             } else {
                 def.effort.as_deref().unwrap_or("low")
             };
-            let max_steps = 10usize;
             let mut steps_used = 0usize;
             let mut tool_calls_used = 0usize;
             let mut child_tokens = 0usize;
@@ -486,7 +568,7 @@ pub async fn run_subagents_parallel(
                             Some(&sub_tools)
                         },
                         Some(0.3),
-                        2048,
+                        max_tokens,
                         Some(sub_effort),
                         &cancel_c,
                         |st| {
@@ -540,7 +622,16 @@ pub async fn run_subagents_parallel(
                     let is_ro_batchable = |name: &str| {
                         matches!(
                             name,
-                            "read_file" | "list_dir" | "grep_search" | "repo_map" | "load_skill"
+                            "read_file"
+                                | "list_dir"
+                                | "grep_search"
+                                | "repo_map"
+                                | "glob_files"
+                                | "read_image"
+                                | "load_skill"
+                                | "web_fetch"
+                                | "search_web"
+                                | "todo_read"
                         )
                     };
                     if is_ro_batchable(&turn.tool_calls[i].name) {
@@ -562,7 +653,9 @@ pub async fn run_subagents_parallel(
                                 step + 1,
                                 batch.len()
                             ));
-                            let mut sub_handles = Vec::with_capacity(batch.len());
+                            let mut sub_handles: Vec<
+                                tokio::task::JoinHandle<Result<(String, String), String>>,
+                            > = Vec::with_capacity(batch.len());
                             for tc in batch {
                                 let parsed_args: serde_json::Value =
                                     serde_json::from_str(&tc.arguments)
@@ -570,6 +663,8 @@ pub async fn run_subagents_parallel(
                                 let hint = parsed_args
                                     .get("path")
                                     .or_else(|| parsed_args.get("query"))
+                                    .or_else(|| parsed_args.get("pattern"))
+                                    .or_else(|| parsed_args.get("url"))
                                     .or_else(|| parsed_args.get("name"))
                                     .and_then(|v| v.as_str())
                                     .unwrap_or(".");
@@ -581,23 +676,64 @@ pub async fn run_subagents_parallel(
                                 );
                                 let ws_cl = ws.clone();
                                 let sk_cl = skills_c.clone();
+                                let tasks_cl = tasks_c.clone();
                                 let tname_cl = tc.name.clone();
-                                sub_handles.push(tokio::task::spawn_blocking(move || {
-                                    let res = if tname_cl == "load_skill" {
-                                        let sname = parsed_args
-                                            .get("name")
+                                sub_handles.push(tokio::spawn(async move {
+                                    let res = if tname_cl == "web_fetch" {
+                                        let u = parsed_args
+                                            .get("url")
                                             .and_then(|v| v.as_str())
                                             .unwrap_or("");
-                                        load_skill_body(&sk_cl, sname, tool_max_chars)
+                                        let to = parsed_args
+                                            .get("timeout_secs")
+                                            .and_then(|v| v.as_u64())
+                                            .unwrap_or(20);
+                                        web::web_fetch(u, tool_max_chars, to).await
+                                    } else if tname_cl == "search_web" {
+                                        let q = parsed_args
+                                            .get("query")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("");
+                                        let lim = parsed_args
+                                            .get("max_results")
+                                            .and_then(|v| v.as_u64())
+                                            .unwrap_or(8)
+                                            as usize;
+                                        web::search_web(q, lim).await
+                                    } else if tname_cl == "todo_read" {
+                                        if let Some(tl) = tasks_cl {
+                                            tl.lock()
+                                                .map(|g| g.format_report())
+                                                .map_err(|_| "task list lock poisoned".to_string())
+                                        } else {
+                                            Ok(("0 tasks".into(), "Task list is empty.".into()))
+                                        }
                                     } else {
-                                        tools::execute_tool_with_opts(
-                                            &ws_cl,
-                                            &tname_cl,
-                                            &parsed_args,
-                                            None,
-                                            tool_max_chars,
-                                            smart_filter,
-                                        )
+                                        tokio::task::spawn_blocking(move || {
+                                            if tname_cl == "load_skill" {
+                                                let sname = parsed_args
+                                                    .get("name")
+                                                    .and_then(|v| v.as_str())
+                                                    .unwrap_or("");
+                                                load_skill_body_in_workspace(
+                                                    Some(&ws_cl),
+                                                    &sk_cl,
+                                                    sname,
+                                                    tool_max_chars,
+                                                )
+                                            } else {
+                                                tools::execute_tool_with_opts(
+                                                    &ws_cl,
+                                                    &tname_cl,
+                                                    &parsed_args,
+                                                    None,
+                                                    tool_max_chars,
+                                                    smart_filter,
+                                                )
+                                            }
+                                        })
+                                        .await
+                                        .map_err(|e| format!("subagent tool task panicked: {e}"))?
                                     };
                                     let sum = res
                                         .as_ref()
@@ -634,16 +770,50 @@ pub async fn run_subagents_parallel(
                     let arg_hint = parsed_args
                         .get("path")
                         .or_else(|| parsed_args.get("query"))
+                        .or_else(|| parsed_args.get("pattern"))
+                        .or_else(|| parsed_args.get("url"))
                         .or_else(|| parsed_args.get("command"))
                         .or_else(|| parsed_args.get("name"))
                         .and_then(|v| v.as_str())
                         .unwrap_or(".");
                     guard.set_activity(format!("step {} · {}({arg_hint})", step + 1, tc.name));
 
-                    let is_write =
-                        matches!(tc.name.as_str(), "edit_file" | "write_file" | "run_command");
-                    let exec_res = if is_write && !allow_writes {
-                        Err("write tools are disabled for this read-only subagent".to_string())
+                    let is_write = matches!(
+                        tc.name.as_str(),
+                        "edit_file" | "write_file" | "delete_file" | "move_file" | "run_command"
+                    );
+                    let is_mcp_tool = mcp_c
+                        .as_ref()
+                        .and_then(|m| m.lock().ok())
+                        .map(|m| m.has_tool(&tc.name))
+                        .unwrap_or(false);
+                    let mut approved = true;
+                    if is_write && !can_attempt_writes {
+                        approved = false;
+                    } else if is_write && !parent_auto_yes {
+                        if let Some(ref appr) = approver_c {
+                            let appr_cl = Arc::clone(appr);
+                            let role_cl = def.name.clone();
+                            let tname_cl = tc.name.clone();
+                            let args_cl = parsed_args.clone();
+                            approved = tokio::task::spawn_blocking(move || {
+                                appr_cl(&role_cl, &tname_cl, &args_cl)
+                            })
+                            .await
+                            .unwrap_or(false);
+                        } else {
+                            approved = false;
+                        }
+                    }
+
+                    let exec_res = if is_write && !can_attempt_writes {
+                        if !def.read_only {
+                            Err("write tools require interactive approval or `--yes` (and `agent` mode)".to_string())
+                        } else {
+                            Err("write tools are disabled for this read-only subagent".to_string())
+                        }
+                    } else if is_write && !approved {
+                        Err("user declined subagent write tool execution".to_string())
                     } else if tc.name == "load_skill" {
                         let child_tg = tray_c.begin(
                             TrayTaskKind::Tool,
@@ -655,7 +825,112 @@ pub async fn run_subagents_parallel(
                             .get("name")
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
-                        let r = load_skill_body(&skills_c, sname, tool_max_chars);
+                        let r = load_skill_body_in_workspace(
+                            Some(&ws),
+                            &skills_c,
+                            sname,
+                            tool_max_chars,
+                        );
+                        child_tg.finish(
+                            r.as_ref()
+                                .map(|(s, _)| s.clone())
+                                .unwrap_or_else(|e| format!("error: {e}")),
+                            0,
+                        );
+                        r
+                    } else if tc.name == "web_fetch" {
+                        let child_tg = tray_c.begin(
+                            TrayTaskKind::Tool,
+                            "web_fetch",
+                            sub_badge_tag.clone(),
+                            arg_hint.to_string(),
+                        );
+                        let u = parsed_args.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                        let to = parsed_args
+                            .get("timeout_secs")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(20);
+                        let r = web::web_fetch(u, tool_max_chars, to).await;
+                        child_tg.finish(
+                            r.as_ref()
+                                .map(|(s, _)| s.clone())
+                                .unwrap_or_else(|e| format!("error: {e}")),
+                            0,
+                        );
+                        r
+                    } else if tc.name == "search_web" {
+                        let child_tg = tray_c.begin(
+                            TrayTaskKind::Tool,
+                            "search_web",
+                            sub_badge_tag.clone(),
+                            arg_hint.to_string(),
+                        );
+                        let q = parsed_args
+                            .get("query")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let lim = parsed_args
+                            .get("max_results")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(8) as usize;
+                        let r = web::search_web(q, lim).await;
+                        child_tg.finish(
+                            r.as_ref()
+                                .map(|(s, _)| s.clone())
+                                .unwrap_or_else(|e| format!("error: {e}")),
+                            0,
+                        );
+                        r
+                    } else if tc.name == "todo_read" {
+                        if let Some(ref tl) = tasks_c {
+                            tl.lock()
+                                .map(|g| g.format_report())
+                                .map_err(|_| "task list lock poisoned".to_string())
+                        } else {
+                            Ok(("0 tasks".into(), "Task list is empty.".into()))
+                        }
+                    } else if tc.name == "todo_write" {
+                        let raw_items = parsed_args
+                            .get("tasks")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        let merge = parsed_args
+                            .get("merge")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        if let Some(ref tl) = tasks_c {
+                            tl.lock()
+                                .map_err(|_| "task list lock poisoned".to_string())
+                                .and_then(|mut g| {
+                                    g.apply_update(&raw_items, merge, Some(&def.name))
+                                })
+                        } else {
+                            Err("shared task list unavailable".into())
+                        }
+                    } else if is_mcp_tool {
+                        let child_tg = tray_c.begin(
+                            TrayTaskKind::Tool,
+                            tc.name.clone(),
+                            sub_badge_tag.clone(),
+                            arg_hint.to_string(),
+                        );
+                        let mcp_cl = mcp_c.clone();
+                        let tname_cl = tc.name.clone();
+                        let args_cl = parsed_args.clone();
+                        let r = tokio::task::spawn_blocking(move || {
+                            let Some(m) = mcp_cl else {
+                                return Err("MCP manager unavailable".to_string());
+                            };
+                            let mut guard_m = m
+                                .lock()
+                                .map_err(|_| "MCP manager lock poisoned".to_string())?;
+                            guard_m
+                                .call_tool(&tname_cl, &args_cl)
+                                .map(|out| ("mcp ok".to_string(), out))
+                        })
+                        .await
+                        .map_err(|e| format!("subagent MCP task panicked: {e}"))?;
                         child_tg.finish(
                             r.as_ref()
                                 .map(|(s, _)| s.clone())
@@ -863,16 +1138,42 @@ mod tests {
         )
         .unwrap();
 
-        let defs = discover_subagents(&dir);
+        let extra_dir = dir.join("extra_agents");
+        fs::create_dir_all(&extra_dir).unwrap();
+        fs::write(
+            extra_dir.join("gpu-tuned.md"),
+            "---\nname: gpu-tuned\ndescription: \"Audit CUDA kernels\"\nread_only: true\n---\nCheck occupancy.\n",
+        )
+        .unwrap();
+
+        let defs = discover_subagents(&dir, &[extra_dir.to_string_lossy().to_string()]);
         let custom = defs
             .iter()
             .find(|d| d.name == "sql-auditor")
             .expect("custom agent");
         assert!(custom.read_only);
         assert_eq!(custom.model.as_deref(), Some("gemini/gemini-2.5-flash"));
+        assert!(defs.iter().any(|d| d.name == "gpu-tuned"));
         assert!(defs.iter().any(|d| d.name == "research"));
         assert!(defs.iter().any(|d| d.name == "reviewer"));
         assert!(defs.iter().any(|d| d.name == "worker"));
+
+        // Verify subagent_tool_schemas forwards MCP schemas and excludes ask_user/manage_process
+        let fake_mcp = vec![serde_json::json!({
+            "type": "function",
+            "function": { "name": "mcp_demo_ping", "description": "ping", "parameters": {"type": "object"} }
+        })];
+        let schemas = subagent_tool_schemas(true, &fake_mcp);
+        let names: Vec<&str> = schemas
+            .iter()
+            .filter_map(|s| s.pointer("/function/name").and_then(|v| v.as_str()))
+            .collect();
+        assert!(names.contains(&"mcp_demo_ping"));
+        assert!(names.contains(&"load_skill"));
+        assert!(names.contains(&"web_fetch"));
+        assert!(names.contains(&"glob_files"));
+        assert!(!names.contains(&"ask_user"));
+        assert!(!names.contains(&"manage_process"));
 
         // Verify multi-LLM routing + workspace allowed_providers privacy lock!
         let mut cfg = AgentConfig::default();
